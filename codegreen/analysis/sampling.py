@@ -100,9 +100,10 @@ def is_jmh_jar(path: str) -> bool:
 
 def java_agent_command(argv: list[str], agent: str, env: dict) -> tuple[list[str], dict]:
     """(argv, env) running `argv` with `agent` loaded where the work runs:
-    JMH forks via -jvmArgsAppend, any other JVM via JAVA_TOOL_OPTIONS."""
+    JMH (a JMH jar, or org.openjdk.jmh.Main on a classpath) forks via -jvmArgsAppend, any other JVM via JAVA_TOOL_OPTIONS.
+    JAVA_TOOL_OPTIONS on JMH would load the agent in the host JVM and its fork alike, both writing one output file."""
     jar = argv[argv.index("-jar") + 1] if "-jar" in argv else ""
-    if jar and is_jmh_jar(jar):
+    if "org.openjdk.jmh.Main" in argv or (jar and is_jmh_jar(jar)):
         # JMH splits one -jvmArgsAppend value on spaces but passes a second occurrence's values unsplit, so the fork gets
         # "-Xms4g -Xmx4g" as one token, cannot start, and JMH still exits 0: merge into the existing value instead.
         if "-jvmArgsAppend" in argv:

@@ -52,6 +52,9 @@ def test_jmh_forks_get_the_agent_once_other_jvms_via_tool_options(tmp_path):
     assert argv == ["java", "-jar", str(app)] and env["JAVA_TOOL_OPTIONS"] == "-Xmx1g -agentpath:x"
     argv, _ = java_agent_command(["java", "-jar", str(jmh), "Bench", "-jvmArgsAppend", "-Xms4g -Xmx4g", "-rf", "json"], "-agentpath:x", {})
     assert argv == ["java", "-jar", str(jmh), "Bench", "-jvmArgsAppend", "-Xms4g -Xmx4g -agentpath:x", "-rf", "json"]
+    cp = ["java", "-cp", "a.jar:b.jar", "org.openjdk.jmh.Main", "^B\\.", "-jvmArgsAppend", "-Xms4g"]
+    argv, env = java_agent_command(cp, "-agentpath:x", {})
+    assert argv == [*cp[:-1], "-Xms4g -agentpath:x"] and "JAVA_TOOL_OPTIONS" not in env, "classpath-mode JMH: the agent goes to the fork only"
 
 
 
