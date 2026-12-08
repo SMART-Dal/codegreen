@@ -1,11 +1,17 @@
 package codegreen.runtime;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FilenameFilter;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Paths;
+import java.io.StringReader;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -63,9 +69,14 @@ import java.util.regex.Pattern;
  *   CG_CP_SUM|tid|name|calls|inclusive_uj|exclusive_uj|time_ns
  * max_gap_ns includes the gap from the last poll to shutdown; update_interval_ms is the observed
  * mean period between counter advances (the whole polled span when it advanced fewer than twice).
+ *
+ * Java 6 source and APIs only: this file is copied into the instrumented project's source tree,
+ * and old projects compile with -source 6 (netty 4.1 netty-common). tests/test_java_runtime_source_level.py.
  */
 public class CodeGreenStandaloneRuntime {
 
+    private static final Charset ASCII = Charset.forName("US-ASCII");
+    private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final boolean LEGACY_EMIT =
         Boolean.parseBoolean(System.getProperty("codegreen.standalone.legacy", "false"));
     // Sums the domains openDomains() selects. The counter advances once per RAPL update period, so a per-call
@@ -93,27 +104,29 @@ public class CodeGreenStandaloneRuntime {
     // threads.
     //
     // Layout of the long[] value: [calls, inclusive_uj, exclusive_uj, time_ns].
-    private static final ThreadLocal<HashMap<String, long[]>> tlAgg =
-        ThreadLocal.withInitial(HashMap::new);
+    private static final ThreadLocal<HashMap<String, long[]>> tlAgg = new ThreadLocal<HashMap<String, long[]>>() {
+        @Override protected HashMap<String, long[]> initialValue() { return new HashMap<String, long[]>(); }
+    };
 
     // Frame stack per thread. ArrayDeque is the JDK's recommended
     // non-thread-safe deque; we never share these across threads.
     //
     // Layout of the long[] frame: [enter_ts_ns, enter_energy_uj, callee_energy_uj].
-    private static final ThreadLocal<Deque<long[]>> tlStack =
-        ThreadLocal.withInitial(ArrayDeque::new);
+    private static final ThreadLocal<Deque<long[]>> tlStack = new ThreadLocal<Deque<long[]>>() {
+        @Override protected Deque<long[]> initialValue() { return new ArrayDeque<long[]>(); }
+    };
 
     // Per-thread name (captured first time we see a thread) so the
     // shutdown hook can emit a stable identifier. Concurrent because
     // many threads register, one thread reads on shutdown.
     private static final java.util.concurrent.ConcurrentHashMap<Long, String> tlNames =
-        new java.util.concurrent.ConcurrentHashMap<>();
+        new java.util.concurrent.ConcurrentHashMap<Long, String>();
 
     // Registry of per-thread aggregator maps so the shutdown hook
     // (which runs on a different thread) can walk every worker's
     // state. We register at first-checkpoint time on each thread.
     private static final ConcurrentLinkedQueue<ThreadState> registry =
-        new ConcurrentLinkedQueue<>();
+        new ConcurrentLinkedQueue<ThreadState>();
 
     private static final class ThreadState {
         final long tid;
@@ -124,8 +137,9 @@ public class CodeGreenStandaloneRuntime {
         }
     }
 
-    private static final ThreadLocal<Boolean> tlRegistered =
-        ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> tlRegistered = new ThreadLocal<Boolean>() {
+        @Override protected Boolean initialValue() { return Boolean.FALSE; }
+    };
 
     private static final class Domain {
         final String path;
@@ -137,15 +151,14 @@ public class CodeGreenStandaloneRuntime {
         Domain(File dir) throws IOException {
             path = dir.getPath();
             fd = new RandomAccessFile(new File(dir, "energy_uj"), "r");
-            range = Long.parseLong(new String(Files.readAllBytes(new File(dir, "max_energy_range_uj").toPath()),
-                StandardCharsets.US_ASCII).trim());
+            range = Long.parseLong(new String(readAll(new File(dir, "max_energy_range_uj")), ASCII).trim());
             last = read();
         }
 
         long read() throws IOException {
             fd.seek(0);
             int n = fd.read(buf);
-            return Long.parseLong(new String(buf, 0, Math.max(n, 0), StandardCharsets.US_ASCII).trim());
+            return Long.parseLong(new String(buf, 0, Math.max(n, 0), ASCII).trim());
         }
 
         long delta() throws IOException {
@@ -153,6 +166,34 @@ public class CodeGreenStandaloneRuntime {
             long d = cur >= last ? cur - last : cur + range - last;
             last = cur;
             return d;
+        }
+    }
+
+    // try-with-resources semantics: close always runs; a close failure propagates only when the body succeeded,
+    // otherwise the body's own exception stays the one thrown.
+    private static void close(Closeable c, boolean bodyOk) throws IOException {
+        if (bodyOk) {
+            c.close();
+            return;
+        }
+        try {
+            c.close();
+        } catch (Throwable suppressed) {
+        }
+    }
+
+    // Files.readAllBytes: the whole file, read to end of file.
+    private static byte[] readAll(File f) throws IOException {
+        FileInputStream in = new FileInputStream(f);
+        boolean ok = false;
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] b = new byte[4096];
+            for (int n; (n = in.read(b)) != -1; ) out.write(b, 0, n);
+            ok = true;
+            return out.toByteArray();
+        } finally {
+            close(in, ok);
         }
     }
 
@@ -168,7 +209,10 @@ public class CodeGreenStandaloneRuntime {
     // CPUs in the Cpus_allowed_list of a /proc status file (process or calling thread).
     private static int allowedCpus(String status) {
         try {
-            for (String line : Files.readAllLines(Paths.get(status), StandardCharsets.US_ASCII)) {
+            // Files.readAllLines: the whole file strictly decoded (malformed input throws), then split into lines.
+            BufferedReader lines = new BufferedReader(new StringReader(
+                ASCII.newDecoder().decode(ByteBuffer.wrap(readAll(new File(status)))).toString()));
+            for (String line; (line = lines.readLine()) != null; ) {
                 if (!line.startsWith("Cpus_allowed_list:")) continue;
                 int n = 0;
                 for (String part : line.substring(18).trim().split(",")) {
@@ -177,14 +221,22 @@ public class CodeGreenStandaloneRuntime {
                 }
                 return n;
             }
-        } catch (IOException | NumberFormatException e) {
-            throw new IllegalStateException("CodeGreen: cannot read the CPU affinity from " + status + " (" + e + ")", e);
+        } catch (IOException e) {
+            throw affinityError(status, e);
+        } catch (NumberFormatException e) {
+            throw affinityError(status, e);
         }
         throw new IllegalStateException("CodeGreen: no Cpus_allowed_list in " + status);
     }
 
-    private static File[] zones(Pattern dirName) {
-        File[] dirs = new File(RAPL_ROOT).listFiles((d, n) -> dirName.matcher(n).matches());
+    private static IllegalStateException affinityError(String status, Exception e) {
+        return new IllegalStateException("CodeGreen: cannot read the CPU affinity from " + status + " (" + e + ")", e);
+    }
+
+    private static File[] zones(final Pattern dirName) {
+        File[] dirs = new File(RAPL_ROOT).listFiles(new FilenameFilter() {
+            public boolean accept(File d, String n) { return dirName.matcher(n).matches(); }
+        });
         if (dirs == null) return new File[0];
         Arrays.sort(dirs);
         return dirs;
@@ -192,7 +244,7 @@ public class CodeGreenStandaloneRuntime {
 
     private static String zoneName(File dir) {
         try {
-            return new String(Files.readAllBytes(new File(dir, "name").toPath()), StandardCharsets.US_ASCII).trim();
+            return new String(readAll(new File(dir, "name")), ASCII).trim();
         } catch (IOException e) {
             throw new IllegalStateException("CodeGreen: cannot read RAPL zone name " + dir + " (" + e + ")", e);
         }
@@ -200,7 +252,7 @@ public class CodeGreenStandaloneRuntime {
 
     private static Domain[] openDomains() {
         File[] top = zones(RAPL_ZONE);
-        List<File> picked = new ArrayList<>();
+        List<File> picked = new ArrayList<File>();
         for (File z : top) if (RAPL_SUPERSET.matcher(zoneName(z)).matches()) picked.add(z);
         if (picked.isEmpty()) {
             for (File z : top) {
@@ -213,23 +265,30 @@ public class CodeGreenStandaloneRuntime {
             throw new IllegalStateException("CodeGreen: no zone matching " + RAPL_ZONE + " under " + RAPL_ROOT
                 + "; per-function energy is unavailable on this host.");
         }
-        List<Domain> out = new ArrayList<>();
+        List<Domain> out = new ArrayList<Domain>();
         for (File dir : picked) {
             try {
                 out.add(new Domain(dir));
-            } catch (IOException | NumberFormatException e) {
-                throw new IllegalStateException("CodeGreen: cannot read RAPL domain " + dir
-                    + " (" + e + "); per-function energy would be wrong. Grant read access to energy_uj.", e);
+            } catch (IOException e) {
+                throw domainError(dir, e);
+            } catch (NumberFormatException e) {
+                throw domainError(dir, e);
             }
         }
         return out.toArray(new Domain[0]);
     }
 
+    private static IllegalStateException domainError(File dir, Exception e) {
+        return new IllegalStateException("CodeGreen: cannot read RAPL domain " + dir
+            + " (" + e + "); per-function energy would be wrong. Grant read access to energy_uj.", e);
+    }
+
     static {
         final Domain[] domains = openDomains();
-        Runtime.getRuntime().addShutdownHook(new Thread(
-            CodeGreenStandaloneRuntime::flushOnExit, "cg-flush"));
-        Thread poller = new Thread(() -> {
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            public void run() { flushOnExit(); }
+        }, "cg-flush"));
+        Thread poller = new Thread(new Runnable() { public void run() {
             long total = 0L, polls = 0L, firstNs = 0L, lastNs = 0L, maxGapNs = 0L, failed = 0L;
             long advances = 0L, firstAdv = 0L, lastAdv = 0L;
             final long samplerCpus = allowedCpus("/proc/thread-self/status");
@@ -240,7 +299,9 @@ public class CodeGreenStandaloneRuntime {
                 for (Domain d : domains) {
                     try {
                         total += d.delta();
-                    } catch (IOException | NumberFormatException e) {
+                    } catch (IOException e) {
+                        failed++;
+                    } catch (NumberFormatException e) {
                         failed++;
                     }
                 }
@@ -257,7 +318,7 @@ public class CodeGreenStandaloneRuntime {
                 stats = new long[] { polls, firstNs, lastNs, maxGapNs, failed, advances, firstAdv, lastAdv, samplerCpus };
                 java.util.concurrent.locks.LockSupport.parkNanos(POLL_NS);
             }
-        }, "cg-rapl");
+        } }, "cg-rapl");
         poller.setDaemon(true);
         poller.start();
     }
@@ -363,8 +424,13 @@ public class CodeGreenStandaloneRuntime {
         String path = System.getenv("CG_CP_CHECKPOINT_FILE");
         try {
             if (path != null && !path.isEmpty()) {
-                try (java.io.FileOutputStream out = new java.io.FileOutputStream(path, true)) {
-                    out.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                FileOutputStream out = new FileOutputStream(path, true);
+                boolean ok = false;
+                try {
+                    out.write(sb.toString().getBytes(UTF8));
+                    ok = true;
+                } finally {
+                    close(out, ok);
                 }
             } else {
                 System.err.print(sb);

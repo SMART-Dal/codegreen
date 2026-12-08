@@ -25,10 +25,12 @@ public class CodeGreenRuntime {
     private static synchronized void initialize() {
         if (!initialized) {
             try {
-                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                    try {
-                        nemb_report_at_exit();
-                    } catch (UnsatisfiedLinkError e) {}
+                Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                    public void run() {
+                        try {
+                            nemb_report_at_exit();
+                        } catch (UnsatisfiedLinkError e) {}
+                    }
                 }));
                 initialized = true;
             } catch (Exception e) {}
