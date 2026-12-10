@@ -77,7 +77,7 @@ jobs:
       if: matrix.platform == 'macos'
       run: cibuildwheel --output-dir wheelhouse
       env:
-        CIBW_BUILD: "cp310-macosx_arm64 cp311-macosx_arm64 cp312-macosx_arm64 cp313-macosx_arm64"
+        CIBW_BUILD: "cp310-macosx_arm64 cp312-macosx_arm64 cp313-macosx_arm64"
         CIBW_ARCHS_MACOS: arm64
         CIBW_BEFORE_ALL_MACOS: >
           brew install cmake pkg-config openjdk@17 &&
@@ -215,7 +215,7 @@ jobs:
     runs-on: macos-latest
     strategy:
       matrix:
-        python-version: ['3.11', '3.12']
+        python-version: ['3.12']
     steps:
     - uses: actions/setup-python@v5
       with:

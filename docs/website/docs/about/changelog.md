@@ -84,6 +84,7 @@ BREAKING (no compatibility shims):
 ### Known limitations
 
 - 0.6.0 is validated on Linux. The macOS and Windows wheels build and import, but the launcher (`run`, `project`, `validate`) uses POSIX process groups and `sched_setaffinity`, so on Windows those commands do not run yet and on macOS `--cores` is unavailable; the `monitor` socket needs a Unix uid.
+- No macOS wheel for Python 3.11 in 0.6.0 (its CI test hangs; under investigation); on that platform pip builds from the source distribution.
 
 ## v0.5.0
 
