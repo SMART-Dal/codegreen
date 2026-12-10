@@ -128,6 +128,7 @@ void add_peer(std::vector<PeerSession>& out, const Record& r, const std::vector<
     out.push_back({r.pid, r.name.empty() ? process_name(r.pid) : r.name});
 }
 
+#ifdef __linux__  // abstract-namespace unix sockets are Linux only; elsewhere the registry uses flock
 std::vector<PeerSession> live_sockets(const std::vector<int>& skip, const std::string& run_id) {
     std::vector<PeerSession> out;
     std::ifstream in("/proc/net/unix");
@@ -146,6 +147,8 @@ std::vector<PeerSession> live_sockets(const std::vector<int>& skip, const std::s
     }
     return out;
 }
+
+#endif
 
 std::vector<PeerSession> live_flocks(const std::vector<std::string>& dirs, const std::vector<int>& skip, const std::string& run_id) {
     std::vector<PeerSession> out;
@@ -176,6 +179,7 @@ std::vector<PeerSession> live_flocks(const std::vector<std::string>& dirs, const
     return out;
 }
 
+#ifdef __linux__
 bool bind_socket(int& fd, const std::string& name) {
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
@@ -190,11 +194,14 @@ bool bind_socket(int& fd, const std::string& name) {
     }
     return true;
 }
+#endif
 }  // namespace
 
 std::vector<PeerSession> SessionRegistry::live(const std::string& mechanism, const std::vector<std::string>& dirs,
                                                const std::vector<int>& skip_pids, const std::string& run_id) {
+#ifdef __linux__
     if (mechanism == "abstract_socket") return live_sockets(skip_pids, run_id);
+#endif
     if (mechanism == "flock") return live_flocks(dirs, skip_pids, run_id);
     return {};
 }
