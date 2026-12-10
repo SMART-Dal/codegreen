@@ -293,7 +293,11 @@ def stop_group(proc: subprocess.Popen, grace_s: float) -> None:
 def thread_masks(pid: int) -> List[set]:
     """Allowed CPUs of every thread of a process (Linux /proc Cpus_allowed_list), [] when it is gone."""
     out = []
-    for f in Path(f"/proc/{pid}/task").glob("*/status"):
+    try:
+        files = list(Path(f"/proc/{pid}/task").glob("*/status"))
+    except OSError:  # gone between the listing and the read (Python < 3.12 raises here)
+        return out
+    for f in files:
         try:
             line = next(ln for ln in f.read_text().splitlines() if ln.startswith("Cpus_allowed_list:"))
         except (OSError, StopIteration):
