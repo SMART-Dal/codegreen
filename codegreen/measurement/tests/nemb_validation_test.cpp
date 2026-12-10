@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdint>
 #include <atomic>
 #include <csignal>
 #include <sched.h>

@@ -1,5 +1,6 @@
 #include "../../../include/nemb/drivers/nvidia_gpu_provider.hpp"
 #include "../../../include/nemb/utils/precision_timer.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <chrono>
 #include <thread>

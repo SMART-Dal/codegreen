@@ -1,6 +1,7 @@
 #include "../../../include/nemb/drivers/intel_rapl_provider.hpp"
 #include "../../../include/nemb/utils/precision_timer.hpp"
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <filesystem>

@@ -36,6 +36,7 @@
  * @endcode
  */
 
+#include <cstdint>
 #include <string>
 #include <chrono>
 #include <vector>

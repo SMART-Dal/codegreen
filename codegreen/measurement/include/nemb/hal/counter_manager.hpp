@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+#include <type_traits>
 #include <cstdint>
 #include <atomic>
 #include <mutex>

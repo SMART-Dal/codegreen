@@ -1,6 +1,8 @@
 #include "../../../include/nemb/core/energy_provider.hpp"
 #include "../../../include/nemb/hal/counter_manager.hpp"
 #include "../../../include/nemb/utils/precision_timer.hpp"
+#include <cstdint>
+#include <limits>
 #include <iostream>
 #include <fstream>
 #include <fcntl.h>

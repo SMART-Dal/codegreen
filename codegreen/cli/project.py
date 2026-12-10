@@ -2,18 +2,19 @@
 
 import os
 import re
-import fcntl
 import fnmatch
 import functools
 import itertools
 import json
 import shutil
 import signal
+import sys
 import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Annotated
+import psutil
 import typer
 from rich.markup import escape
 from codegreen.analysis import attribution
@@ -295,8 +296,9 @@ def reflink_copy(src: Path, dst: Path) -> None:
     """Copy-on-write clone of a file where the filesystem supports it (the copy shares no writable state), else a plain copy."""
     with open(src, "rb") as s, open(dst, "wb") as d:
         try:
+            import fcntl
             fcntl.ioctl(d.fileno(), FICLONE, s.fileno())
-        except OSError:
+        except (ImportError, OSError):
             shutil.copyfileobj(s, d)
     shutil.copystat(src, dst)
 
@@ -469,7 +471,7 @@ class CapWatch:
         p = {"checkpoints": sum(x["checkpoints"] for x in files), "elapsed_s": max(x["elapsed_s"] for x in files), "cap": max(x["cap"] for x in files)}
         if p["elapsed_s"] >= self.early and p["cap"] and p["checkpoints"] / p["elapsed_s"] * self.expected > p["cap"]:
             self.tripped = {"checkpoints": p["checkpoints"], "elapsed_s": p["elapsed_s"], "cap": p["cap"], "projected": p["checkpoints"] / p["elapsed_s"] * self.expected}
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            psutil.Process(pid).terminate() if sys.platform == "win32" else os.killpg(os.getpgid(pid), signal.SIGTERM)
 
     def __getattr__(self, name: str):
         return getattr(self.gpu, name)

@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include <sys/select.h>
 #include <errno.h>
+#include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 

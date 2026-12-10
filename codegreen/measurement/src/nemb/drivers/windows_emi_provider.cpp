@@ -1,6 +1,8 @@
 #ifdef _WIN32
 #include "../../../include/nemb/drivers/windows_emi_provider.hpp"
 #include "../../../include/nemb/utils/precision_timer.hpp"
+#include <cctype>
+#include <iomanip>
 #include <iostream>
 #include <algorithm>
 

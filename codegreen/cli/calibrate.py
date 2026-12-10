@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 from rich.console import Console
+import psutil
 import typer
 from codegreen.cli.backends import SensorType, _NEMBBackend, _select_providers
 from codegreen.cli.common import _load_language_config, child_env, console, load_config
@@ -35,9 +36,8 @@ def read_first(*paths: Path) -> Optional[str]:
     return None
 
 def busy_cpu_seconds() -> float:
-    """Host CPU seconds spent busy so far: user+nice+system+irq+softirq+steal of /proc/stat's aggregate line."""
-    f = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
-    return (f[0] + f[1] + f[2] + f[5] + f[6] + f[7]) / os.sysconf("SC_CLK_TCK")
+    """Host CPU seconds spent busy so far: every psutil CPU time but idle and iowait (guest time is already in user)."""
+    return sum(v for k, v in psutil.cpu_times()._asdict().items() if k not in ("idle", "iowait", "guest", "guest_nice"))
 
 def host_state() -> Dict[str, Any]:
     """Governor(s), turbo and C-state policy: the conditions an idle power is only valid under."""

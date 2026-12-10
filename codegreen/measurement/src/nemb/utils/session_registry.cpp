@@ -1,5 +1,6 @@
 #include "nemb/utils/session_registry.hpp"
 
+#include <cstdint>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>

@@ -1,4 +1,5 @@
 // Hardware-free test of nemb::probe: a controlled clock and a constant-power energy series.
+#include <cstdint>
 #include <atomic>
 #include <chrono>
 #include <cmath>

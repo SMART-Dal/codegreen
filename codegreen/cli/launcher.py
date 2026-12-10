@@ -9,11 +9,14 @@ import shutil
 import signal
 import subprocess
 import sys
-import resource
 import tempfile
 import time
 import functools
 import psutil
+try:
+    import resource
+except ImportError:  # Windows has no resource module: a local launch then reports no CPU accounting
+    resource = None
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Dict, List, Tuple, Union
@@ -321,6 +324,8 @@ class LocalLauncher:
         return Availability(self.name, True)
 
     def prepare(self, cmd, shell, cwd, env, cores, name) -> Prepared:
+        if resource is None:
+            return Prepared(cmd, shell, cwd, env)
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         def cpu() -> int:
             after = resource.getrusage(resource.RUSAGE_CHILDREN)

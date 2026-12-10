@@ -3764,11 +3764,10 @@ class TestNembCore:
             for sock in socks:
                 sock.close()
 
+    @pytest.mark.needs_energy
     def test_run_id_lives_in_memory_and_cli_children_get_the_clis_own(self, monkeypatch):
         rt = self._rt()
         monkeypatch.delenv("CODEGREEN_RUN_ID", raising=False)
-        if rt.load_nemb_library() is None:
-            pytest.skip("no libcodegreen-nemb on this host")
         rt._get_nemb_client()
         assert "CODEGREEN_RUN_ID" not in os.environ and len(rt._own_run_id()) == 16  # the library never writes the environment
         assert rt._own_run_id() == rt._own_run_id()
@@ -4085,6 +4084,7 @@ class TestRelease06Fixes:
         assert cfg["project_java"]["child_sampler"] == "java_poller" and cal.poller_interval_ms() == cal.load_config()["measurement"]["java_poller"]["interval_ms"]
         assert cal.configuration_key(cal.poller_interval_ms(), "parent+java_poller") == "10ms/parent+java_poller"
 
+    @pytest.mark.needs_energy
     @pytest.mark.skipif(not (__import__("shutil").which("javac") and __import__("shutil").which("java")), reason="needs a JDK")
     def test_a_jvm_hosts_the_poller_for_the_length_of_the_block(self):
         import psutil
@@ -4094,6 +4094,23 @@ class TestRelease06Fixes:
         with java_poller():
             assert len(mine()) == 1
         assert mine() == []
+
+    def test_the_cli_imports_and_answers_without_the_unix_only_modules(self):
+        code = ("import sys, psutil\n"
+                "for m in ('resource', 'fcntl', 'termios', 'pwd', 'grp', 'pty', 'tty', 'syslog'): sys.modules[m] = None\n"
+                "import codegreen\n"
+                "from typer.testing import CliRunner\n"
+                "from codegreen.cli.cli import app\n"
+                "r = CliRunner().invoke(app, ['--version'])\n"
+                "assert r.exit_code == 0 and codegreen.__version__ in r.output, r.output\n"
+                "from codegreen.cli.launcher import LocalLauncher\n"
+                "assert LocalLauncher().prepare('x', False, None, {}, '', 'x').cpu() is None\n"
+                "from codegreen.cli.project import reflink_copy\n"
+                "import pathlib, tempfile\n"
+                "d = pathlib.Path(tempfile.mkdtemp()); (d / 'a').write_text('x'); reflink_copy(d / 'a', d / 'b')\n"
+                "assert (d / 'b').read_text() == 'x'\n")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
 
     def test_the_python_cap_count_skips_calibration_and_restarts_its_clock(self, tmp_path, monkeypatch):
         import types
@@ -4147,7 +4164,8 @@ class TestRelease06Fixes:
     def test_a_second_ctrl_c_during_the_grace_loop_still_kills_the_group(self):
         import signal as sg
         from codegreen.cli.launcher import stop_group
-        proc = subprocess.Popen(["bash", "-c", "trap '' TERM; sleep 60 & wait"], start_new_session=True)
+        proc = subprocess.Popen(["bash", "-c", "trap '' TERM; sleep 60 & echo up; wait"], stdout=subprocess.PIPE, start_new_session=True)
+        assert proc.stdout.readline() == b"up\n"
         sg.signal(sg.SIGALRM, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
         sg.setitimer(sg.ITIMER_REAL, 0.3)
         try:

@@ -1,6 +1,7 @@
 #include "../../../include/nemb/core/measurement_coordinator.hpp"
 #include "../../../include/nemb/utils/precision_timer.hpp"
 
+#include <cstddef>
 #include <algorithm>
 #include <numeric>
 #include <cmath>

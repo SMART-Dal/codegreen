@@ -1,5 +1,7 @@
 #include "../../../include/nemb/utils/precision_timer.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <thread>
 #include <fstream>

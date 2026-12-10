@@ -2,6 +2,7 @@
 #include "../../../include/nemb/drivers/darwin_ioreport_provider.hpp"
 #include "../../../include/nemb/utils/precision_timer.hpp"
 #include <dlfcn.h>
+#include <cctype>
 #include <iostream>
 #include <unistd.h>
 

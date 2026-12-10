@@ -1,5 +1,6 @@
 #include "../../../include/nemb/hal/counter_manager.hpp"
 
+#include <cctype>
 #include <iostream>
 #include <sstream>
 #include <iomanip>

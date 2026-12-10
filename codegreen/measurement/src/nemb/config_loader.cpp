@@ -1,5 +1,7 @@
 #include "nemb/config_loader.hpp"
 
+#include <cstdint>
+#include <type_traits>
 #include <fstream>
 #include <filesystem>
 #include <stdexcept>
