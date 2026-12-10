@@ -81,6 +81,10 @@ BREAKING (no compatibility shims):
 - The `auto` basis rule: thresholds in `attribution.basis_rule` are defaults to be tuned on your hosts; each function's shares are of the attributed energy of the run its primary basis measured.
 - The Java standalone poller does not register NEMB sessions, so its sampler block has `registry: null`.
 
+### Known limitations
+
+- 0.6.0 is validated on Linux. The macOS and Windows wheels build and import, but the launcher (`run`, `project`, `validate`) uses POSIX process groups and `sched_setaffinity`, so on Windows those commands do not run yet and on macOS `--cores` is unavailable; the `monitor` socket needs a Unix uid.
+
 ## v0.5.0
 
 ### Measurement validity
