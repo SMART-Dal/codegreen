@@ -5,9 +5,8 @@ Complete reference for the `codegreen` command-line interface.
 `codegreen --help` groups the commands into four panels: **Measurement**
 (`measure`, `analyze`, `run`, `monitor`, `project`, `timeline`), **Setup**
 (`init`, `config`, `init-sensors`), **Diagnostics** (`info`, `capabilities`,
-`doctor`) and **Validation** (`benchmark`). Three more commands
-(`measure-workload`, `validate`, `validate-accuracy`) are hidden from the
-help but work. Every command accepts `-h`/`--help`.
+`doctor`) and **Validation** (`validate`, `benchmark`). One more command,
+`measure-workload`, is hidden from the help but works. Every command accepts `-h`/`--help`.
 
 ## Global Options
 
@@ -20,7 +19,7 @@ codegreen [OPTIONS] COMMAND [ARGS]...
 | `--debug, --verbose` | Verbose diagnostic output (sets `CODEGREEN_DEBUG=1`, which also shows the native library's provider messages) |
 | `--config PATH` | Configuration file to use (sets `CODEGREEN_CONFIG`) |
 | `-v, --version` | Show version and exit |
-| `--log-level [DEBUG|INFO|WARNING|ERROR]` | Accepted; has no effect in 0.5.0 (it sets `CODEGREEN_LOG_LEVEL`, which nothing reads) |
+| `--log-level [DEBUG|INFO|WARNING|ERROR]` | Accepted; has no effect in 0.6.0 (it sets `CODEGREEN_LOG_LEVEL`, which nothing reads) |
 | `--install-completion` | Install shell completion |
 | `--show-completion` | Print shell completion script |
 | `-h, --help` | Show help message |
@@ -41,10 +40,12 @@ codegreen measure [OPTIONS] LANGUAGE:{python|cpp|java|c|javascript} SCRIPT [ARGS
 |--------|-------------|
 | `-o, --output PATH` | Also write the `--json` report to this file |
 | `-s, --sensors [rapl|nvidia|amd_gpu|amd_cpu]` | Sensors to measure (repeatable; the keys of `measurement.sensor_providers`). Default: `measurement.default_sensors` |
-| `-p, --precision [low|medium|high]` | Accepted for compatibility; has no effect in 0.5.0 (the sampler period is `measurement.nemb.coordinator.measurement_interval_ms`) |
+| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`); NEMB's sampler runs on one CPU outside them (`measurement.nemb.coordinator.sampler_cpu`), which the measured process is also allowed. See [`--cores`](#--cores) |
+| `--compiler-flags TEXT` | Compiler flags (C/C++/Java), default `languages.<lang>.compiler_flags` (`-O2` for C/C++); recorded in `meta.build` |
+| `--log-dir PATH` | Save the workload's full stdout/stderr here (the console shows a tail and the path) |
 | `-g, --granularity [coarse|fine]` | Instrumentation level (default: coarse) |
 | `--export-plot PATH` | Export energy timeline (HTML default, or PNG/PDF) |
-| `-t, --timeout INTEGER` | Kill the program after this many seconds (default: 300); the result is then invalid (`INCOMPLETE_TIMEOUT`) |
+| `-t, --timeout INTEGER` | Kill the program after this many seconds (default: `measurement.measure.timeout_s`); the result is then invalid (`INCOMPLETE_TIMEOUT`) |
 | `--verbose` | Verbose output |
 | `--json` | Output results in JSON format |
 | `--no-cleanup` | Keep the instrumented copy and other temporary files |
@@ -139,14 +140,17 @@ Use `--` before commands that have their own flags; otherwise flags such as
 | Option | Description |
 |--------|-------------|
 | `-n, --repeat INTEGER` | Number of repetitions (default: 10) |
-| `-w, --warmup INTEGER` | Unmeasured warmup runs before the measured ones, each limited to 300 s (default: 1; `runs.warmup_runs`) |
+| `-w, --warmup INTEGER` | Unmeasured warmup runs before the measured ones, each limited to `measurement.run_path.unmeasured_timeout_s` (default: 1; `runs.warmup_runs` configured, `runs.warmup_runs_executed` executed) |
 | `--stdin TEXT` | Bind this file as the subprocess's stdin on every repeat (cat/hash/ETL workloads) |
 | `--json` | Output results as JSON |
 | `--budget FLOAT` | Energy budget in joules; exit 1 when the mean energy exceeds it |
-| `--validate / --no-validate` | Execute the command once, unmeasured, before measuring (default: validate). A failing command is also caught by the first measured run |
-| `--validate-timeout INTEGER` | Seconds allowed for the validation run (default: 300) |
-| `--timeout INTEGER` | Per-run limit in seconds (default: none) |
-| `-s, --sensors [rapl|nvidia|amd_gpu|amd_cpu]` | Sensors summed into the energy (default: `measurement.default_sensors`) |
+| `--validate / --no-validate` | Execute the command once, unmeasured, before measuring (default: validate; `runs.validation_run` records whether it ran). A failing command is also caught by the first measured run |
+| `--validate-timeout INTEGER` | Seconds allowed for the validation run (default: `measurement.run_path.unmeasured_timeout_s`) |
+| `--timeout INTEGER` | Per-run limit in seconds (default: `measurement.run_path.timeout_s`, none) |
+| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`); NEMB's sampler runs outside them. See [`--cores`](#--cores) |
+| `--log-dir PATH` | Save the workload's full stdout/stderr here |
+| `--idle-probe` | Run `codegreen calibrate idle` first (`calibration.idle.duration_s`) so the report carries the dynamic/static split |
+| `-s, --sensors [rapl|nvidia|amd_gpu|amd_cpu|auto|all]` | Sensors measured (default `auto`: all domains are measured and reported, a GPU domain counts in the headline energy only when a process of the run appeared in the NVML process list; `sensors` records the evidence; without usable evidence (library lacks `nemb_gpu_processes_json`, source errors, a run shorter than one poll) the GPU stays in the total with the warning `GPU_EVIDENCE_UNAVAILABLE`; an excluded GPU sets `GPU_EXCLUDED` instead of `GPU_IN_TOTAL`; `all` always sums it) |
 
 **Output.** Mean energy with standard deviation, min/max range, 95 %
 confidence interval and coefficient of variation; mean time and power; the
@@ -234,8 +238,8 @@ codegreen monitor --exporter prometheus --prometheus-port 9464
 
 ### `project`
 
-Profile a project's energy consumption with per-function attribution.
-Three-phase workflow: DISCOVER -> INSTRUMENT+BUILD -> MEASURE. See the
+Profile a project's energy consumption with per-function attribution. The project is copied and everything runs in the copy
+(the original is never written): DISCOVER, a SAMPLED PASS (always), and an optional PROBE PASS. See the
 [Project Profiling guide](project-profiling.md) for the full walkthrough.
 
 ```bash
@@ -248,24 +252,30 @@ codegreen project [OPTIONS] LANGUAGE:{python|cpp|java|c|javascript} PROJECT_DIR
 | `-r, --run-cmd TEXT` | Run command, executed in `PROJECT_DIR` (e.g. `java -jar target/benchmarks.jar`); required |
 | `-s, --source-glob TEXT` | Source file glob pattern, project-relative (repeatable) |
 | `-g, --granularity [coarse|fine]` | Instrumentation level (default: fine) |
-| `--cores TEXT` | CPU cores for taskset (e.g. `0-7`) |
-| `-n, --repeat INTEGER` | Measurement repetitions, 30 s apart (default: 1) |
+| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`) through the launcher; see [`--cores`](#--cores) |
+| `-n, --repeat INTEGER` | Measurement repetitions, `measurement.project.cooldown_s` apart (default: 1) |
 | `--json` | Output as JSON |
-| `--no-cleanup` | Keep instrumented files |
-| `-o, --output PATH` | Directory for `project_results.json` |
-| `--sync-device TEXT` | Accelerator to synchronise at every probe (Python: `cuda`). Runs `torch.cuda.synchronize()` before each enter/exit timestamp so a frame owns the device work it launched. Costs one device drain per probe (no CPU/GPU overlap). Fails if no synchronisation ran. Off by default |
-| `--min-attribution-pct FLOAT` | Floor for `attribution_pct` (exclusive function energy / total run energy; default: 25.0). Below it the result carries an `attribution_warning` |
+| `--no-cleanup` | Keep the temporary instrumented copy (a `--workdir` is always kept) |
+| `--workdir PATH` | Directory for the copy: absent or empty, and not inside the project. Default: a temporary directory under `measurement.project.copy.workdir_root` |
+| `--select [all|sampled]` | Functions the probe pass instruments: all, or those the sampled pass found, down to `measurement.project.selection` (default: all). Needs `--basis auto\|probe` or `--overhead-check` |
+| `--functions PATH` | File of record names (one per line) the probe pass instruments; with `--select sampled`, their intersection. Needs a probe pass |
+| `--basis [sampled|probe|auto]` | Primary basis per function: `sampled`, `probe` (every probed function) or `auto` (the `attribution.basis_rule` per function). Default `attribution.default_basis` (`sampled`). `probe` and `auto` add a probe pass |
+| `--launcher [local|docker]` | Where the workload runs (`launchers.*`; default `launchers.default`). The probe pass needs `local` |
+| `--overhead-check` | Run `measurement.project.overhead.runs` interleaved plain and probed pairs in ABBA order, the first probed run being the probe pass (the plain one in a second copy of the project, beside `--workdir` when given) and compare the medians of the measured and the predicted probe overhead (`OVERHEAD_HIGH`, `OVERHEAD_MISPREDICTED`, `OVERHEAD_UNMEASURED`, `OVERHEAD_UNINFORMATIVE` when the bootstrap interval of the log ratio is wider than `validate.overhead_log_tol`) |
+| `-o, --output PATH` | Directory for `project_results.json`, the same document `--json` prints, and `logs/` |
+| `--sync-device TEXT` | Accelerator to synchronise at every probe (Python: `cuda`). Runs `torch.cuda.synchronize()` before each enter/exit timestamp so a frame owns the device work it launched. Costs one device drain per probe (no CPU/GPU overlap). Fails if no synchronisation ran. Needs a probe pass (`--basis auto\|probe`). Off by default |
+| `--min-attribution-pct FLOAT` | Floor for `attribution_pct` (the project functions' summed primary self energy over the run's energy in `energy_unit`; default: 25.0). Below it the result carries an `attribution_warning` |
 | `--sensors [rapl|nvidia|amd_gpu|amd_cpu]` | Sensors summed into the energy, as on `measure` (default: `measurement.default_sensors`) |
 
 `--source-glob` is repeatable. If an explicit glob matches no files, or no
-checkpoint records are captured, the command exits 1. The output fields are
+checkpoint records are captured, the command exits 1; under `--json` every such failure is
+`{"success": false, "error": ..., "failure": {"code": ...}}` (codes in [Project Profiling](project-profiling.md#output)). The output fields are
 described in [Project Profiling](project-profiling.md#output);
 `skipped_functions` lists functions that are not instrumented (async
 functions, generators, coroutines, C++ `constexpr`/`consteval` and some C
 functions).
 
-Each entry of `runs` carries `sampler`, `validity`, `resolution_ns` and
-`overlapping_threads`, and each function a `quality`. The top-level
+Each entry of `runs` carries `sampler`, `validity` and `resolution_ns`, and each function with calls a `quality`. The top-level
 `validity` merges every run (each text is prefixed `run N:`), and an invalid
 result exits 3 with `success: false` like `measure`.
 
@@ -281,6 +291,7 @@ result exits 3 with `success: false` like `measure`.
 - `aggregate_only`: the function's summed time spans at least
   `aggregate_min_factor` resolutions. Use the total, not per-call figures.
 - `below_resolution`: below both.
+- `gap_spanned` replaces `measured` or `aggregate_only` when a call's enter or exit marker interpolates across a gap in a provider's readings (`sampler.gap_indices`; a gap strictly inside the window is harmless). `provider_lost` does so when a provider in the total had no valid reading on one side of a call's marker (`provider_clamped`); it wins over `gap_spanned`.
 
 `project` is the command for exclusive per-function attribution. Pass
 `--cores` with at least two CPUs; a one-CPU set carries the warning
@@ -386,8 +397,10 @@ codegreen init [OPTIONS]
 
 ### `init-sensors`
 
-Linux: creates a `codegreen` group, adds the current user, makes the RAPL
-powercap files readable by the group and installs a udev rule that keeps the
+Linux: creates the group named by `permissions.group` (default `codegreen`, the same
+group `install/setup_permissions.sh` uses), adds the current user, makes the
+powercap energy files of every `permissions.powercap_prefixes` zone (`intel-rapl`
+and `amd_rapl`) readable by the group and installs a udev rule that keeps the
 permissions across reboots. Run it once with sudo, then log out and back in.
 
 ```bash
@@ -457,6 +470,55 @@ read again because another provider reads the same counter group (`intel_rapl`
 and `amd_rapl` both read the AMD package counter), or not tried because an
 earlier alternative initialized. A sensor with no working provider is an issue.
 
+It also explains counter access per path: powercap `energy_uj` readability for
+`intel-rapl` and `amd_rapl`, `/dev/cpu/*/msr` with `CAP_SYS_RAWIO`,
+`perf_event_paranoid` (what the level allows), membership of the permission group
+and, on a scheduler-managed host with no readable counter, the hint that shared
+clusters usually lock counter access down.
+
+### `--cores`
+
+`--cores LIST` (run, measure, project) always pins the workload to `LIST` with `measurement.launcher.pin_command` and
+sets `CODEGREEN_WORKLOAD_CPUS` and `CODEGREEN_SAMPLER_CPU` for a NEMB library inside it. The sampler CPU follows
+`measurement.nemb.coordinator.sampler_cpu`: an integer, `auto` (the first CPU this process may use outside `LIST`) or
+`null` (sampler unpinned); the rule is the native library's: `LIST` equal to every allowed CPU, an integer the process may not use, or
+an integer that is the workload's only CPU leaves the sampler unpinned with the warning `SAMPLER_SHARES_WORKLOAD_CPUS`, never an error.
+Where the library lives in the workload (`measure`, `project`) the child's mask is `LIST` plus the sampler CPU. A
+command that pins itself (`taskset`, `numactl`, at a command-word position, also inside `sh -c`) to a readable mask other
+than `LIST` is refused; one that pins to the same or an unreadable mask (hex mask, node list, `taskset -p`) runs under both
+pins and its library is given `CODEGREEN_SAMPLER_CPU=off` (the sampler cannot sit outside a mask that is exactly the
+workload's): warning `SAMPLER_SHARES_WORKLOAD_CPUS`. For `run`, after the library is up the `codegreen` process
+itself leaves `LIST` (its sampler thread keeps the CPU native gave it). While the workload runs every thread's allowed
+CPUs (`/proc/<pid>/task/*/status`) are polled every `measurement.launcher.poll_s`; a process or thread outside its mask
+sets `AFFINITY_ESCAPED`. A workload is stopped as a process group on timeout, Ctrl-C and
+(`launcher.kill_group_after_exit`) when background processes outlive it; a daemon that left the group with `setsid` is
+only reached while it is still in the process tree.
+
+### `calibrate`
+
+```bash
+codegreen calibrate idle [--duration SECONDS] [--json]
+```
+
+Measures idle power per top-level energy domain for `calibration.idle.duration_s` seconds (60) in every configuration
+of `calibration.configurations` and writes one document to `calibration.path` (default `~/.codegreen/calibration.json`)
+with the governor, turbo state and C-state policy. Idle power depends on the sampler load, so the document has one entry
+per configuration, keyed `<interval>ms/<samplers>`: `run` at the sampler interval `run` ends up with, the library in this
+process (`1000ms/parent` on a host whose providers read counters), `project` at the coordinator interval with a second
+process hosting a sampler (`10ms/parent+child`). A report selects the entry of its own `sampler.interval_ms`, samplers
+and providers. Each entry holds, per domain, `mean_w` (mean of `calibration.block_s` block means, the one source of the
+split and the noise test), `boundary_mean_w`, `std_w`, the long-run variance rate `var_rate_w2s` (batch means; at least
+`calibration.min_blocks` blocks), the stationarity statistic `half_diff_w` with its bound and the boundary/block-mean
+consistency statistic. It exits 3 when the host was busier than `calibration.idle.max_host_busy_cpus` during a probe;
+with `--json` stdout holds only the document (`quiet_check.quiet` carries the verdict) and the human lines go to stderr.
+`run` and `project` reports then carry `domains_split` (per-domain `dynamic_j` and `static_j`) and an `idle` block.
+Without a usable calibration the split is null with the warning `IDLE_UNCALIBRATED`; `idle.status` says why (`missing`,
+`stale`, `host_mismatch`, `policy_mismatch` (governor/turbo/C-states), `configuration_missing`, `provider_mismatch`,
+`unquiet`, `insufficient`, `inconsistent`) and a probe whose halves differ beyond `noise_k` sigma is
+`nonstationary` with the warning `IDLE_NONSTATIONARY`. Idle power is never assumed. `DYNAMIC_BELOW_NOISE` flags a
+dynamic energy of the headline domains below `calibration.noise_k * sqrt(s2 * (T + T^2/T_cal))`, `s2` the variance rate
+of their summed idle power and `T_cal` the span of the blocks.
+
 ### `benchmark`
 
 Run benchmark programs under CodeGreen and `perf` RAPL and compare the readings. Suites: `benchmarksgame` (default) and `perfopt` (Java JMH benchmarks). The `benchmarksgame` suite reads its programs from `benchmark/benchmarksgame/` of a source checkout, which is not in the git repository or the wheel; without them it reports 0 runs.
@@ -507,51 +569,35 @@ codegreen measure-workload [OPTIONS]
 | `--duration INTEGER` | Duration in seconds (default: 3) |
 | `--workload TEXT` | `cpu_stress` (default), `memory_stress` |
 
-### `validate` (hidden)
+### `validate`
 
-Cross-validates CodeGreen's NEMB against native tools (`perf`, `rapl`,
-`nvidia-smi`). Hidden from `--help` because it is research-grade and
-requires root.
+Checks the attribution against ground-truth programs shipped with CodeGreen (see [Validation](validation.md)): Python and
+Java serial, threaded, idle and energy programs, and a GPU program when a GPU is present. Each program runs through
+`codegreen project` once per basis (sampled, instrumented) and every function's share of the dynamic energy is compared with
+the program's truth.
 
 ```bash
-sudo codegreen validate [OPTIONS]
+codegreen validate [OPTIONS] [PROGRAM]...
 ```
 
 | Option | Description |
 |--------|-------------|
-| `--reference TEXT` | Reference tool: `rapl`, `perf`, `both` (default `both`) |
-| `-d, --duration INTEGER` | Duration in seconds (default 5) |
-| `-t, --tolerance FLOAT` | Acceptable error percentage (default 5.0) |
+| `PROGRAM...` | Programs to run (default: every program of `validate.programs`) |
+| `-o, --output PATH` | Write the machine-readable report (`validate.schema.json`) |
+| `--json` | Print only the report on stdout |
+| `--list` | List the programs and exit |
 
-For day-to-day cross-validation, prefer
-[example 10](../examples/10_codegreen_vs_perf.md), which uses only the
-public `codegreen run` + `perf stat` and needs no root.
-
-### `validate-accuracy` (hidden)
-
-Reproduces the validation experiments from the CodeGreen paper. Hidden
-from `--help`.
-
-```bash
-codegreen validate-accuracy [OPTIONS] [EXPERIMENT]
-```
-
-`EXPERIMENT` is one of `overhead`, `accuracy`, `scalability`, `crosslang`,
-`linearity`, `all` (default).
-
-| Option | Description |
-|--------|-------------|
-| `-o, --output-dir PATH` | Output directory (default: `validation_results`) |
-| `--latex` | Generate LaTeX tables |
-| `--plots` | Generate plots |
-| `-r, --reps INTEGER` | Repetitions per test (default: 30) |
+Each criterion is `PASS`, `FAIL`, `UNINFORMATIVE` or `UNAVAILABLE` with its reason; a program is `PASS` when all its criteria
+are `PASS` or `UNINFORMATIVE`, else `FAIL` when one failed, else `PARTIAL`. The exit code is 1 when any criterion fails and 2
+(with `success: false`) when none passed. Run `codegreen calibrate idle` first, on a quiet host.
 
 ## Exit codes and measurement validity
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Error: bad arguments, a failed `project` build, a `run` command that exits non-zero, no energy read at all, `--budget` exceeded |
+| 1 | Error: bad arguments, a failed `project` build, a `run` command that exits non-zero, no energy read at all, `--budget` exceeded, a `validate` criterion that FAILs |
+| 2 | `validate`: no criterion PASSed (everything UNAVAILABLE or UNINFORMATIVE), or an unknown program name |
 | 3 | `measure`, `run`, `project` (and `measure-workload`): invalid measurement (`measurement.report.validity.fail_on_invalid`, default `true`). For `measure` this includes a program that does not compile (`COMPILE_FAILED`), crashes (`INCOMPLETE_CRASH`) or times out (`INCOMPLETE_TIMEOUT`) |
 
 `monitor` and the Python API do not change the exit code; read their
@@ -568,7 +614,7 @@ energy, calls and `quality`.
 
 | Code | Command | Meaning |
 |---|---|---|
-| `STALE_LIBRARY` | measure, project | Result block without sampler statistics (`libcodegreen-nemb` older than ABI 4); rebuild it |
+| `STALE_LIBRARY` | measure, project | Result block without sampler statistics (a binary linked against an older `libcodegreen-nemb`); rebuild it. A library of another ABI or package version loaded by the runtime or the CLI fails earlier with `NEMB_VERSION_MISMATCH` |
 | `NEMB_INIT_FAILED` | measure | NEMB could not start, e.g. a `--sensors` provider is unavailable |
 | `INCOMPLETE_TIMEOUT` | measure | Killed at `--timeout` |
 | `INCOMPLETE_CRASH` | measure, project | Non-zero exit or launch failure |
@@ -580,13 +626,20 @@ energy, calls and `quality`.
 | `CHECKPOINT_CAP` | measure, project | Markers dropped at `measurement.report.max_checkpoints` |
 | `BUFFER_WRAPPED` | measure, project | Ring buffer overwrote the start of the run |
 | `MARKER_CLAMPED` | measure, project | A marker lies outside the sampled range |
-| `TOTAL_BELOW_RESOLUTION` | measure, project | Root window (or the whole run, for aggregating runtimes) spans fewer than `min_window_samples` readings |
+| `TOTAL_BELOW_RESOLUTION` | measure, project | Root window (or the whole run, for aggregating runtimes) spans fewer than `min_window_updates` (default 5) updates of the slowest provider in the total |
 | `ZERO_ENERGY` | measure, project | Root window measured 0 J |
 | `NEGATIVE_ENERGY` | measure, project, Session | Cumulative energy decreases between markers, or a task's energy is negative |
-| `RUN_BELOW_RESOLUTION` | run | Mean run shorter than `min_run_updates` resolutions of the finest selected provider |
+| `RUN_BELOW_RESOLUTION` | run | Mean run shorter than `min_run_updates` resolutions of a headline provider (CPU domains, and a GPU with evidence of use or selected with `--sensors`) |
 | `COUNTER_INTEGRAL_DIVERGED` | measure, run, project, Session | A provider's boundary energy counter and its power integral (`providers[].counter_check`) differ by more than `counter_check.tolerance` of the integral plus one update interval of energy per counter read and at the end (a counter read discards what accrued since its last update). Another process reading the counter or instant power (`nvidia-smi --query-gpu=power.draw.instant`, DCGM) makes the NVML counter lose energy. Severity `counter_check.severity` (default fatal) |
 | `ZERO_ENERGY_RUNS` | run | At least one run read 0 J |
 | `NEGATIVE_ENERGY_RUNS` | run | At least one run read negative energy |
+| `PROVIDER_LOST` (warning) | measure, project, run, Session | A provider's reads failed (mid-run, or at a boundary read of `run` or a `Session` task): its domains are `null` and the totals exclude it, for every marker and, in `run`, for every repetition (`runs.lost_domains`, `excluded_domains`); calls whose marker could not use it have quality `provider_lost`; the other providers are unaffected |
+| `CONCURRENT_MEASUREMENT` (warning) | measure, project, run, Session | Another NEMB session was live at start (`sampler.concurrent_sessions`); the counters are system-wide |
+| `REGISTRY_PER_USER` (warning) | measure, project, run, Session | The session registry is per user, so only this user's concurrent measurements are detected |
+| `REGISTRY_UNAVAILABLE` (warning) | measure, project, run, Session | No session registry mechanism works here: concurrent measurements cannot be detected |
+| `SAMPLER_SHARES_WORKLOAD_CPUS` (warning) | measure, project, run, Session | The sampler could not be kept off the workload's CPUs (the requested CPU is not allowed, none is free, or a thread may still run on the sampler's CPU at report time) |
+| `WORKLOAD_CPUS_OUTSIDE_MASK` (warning) | measure, project, run, Session | `CODEGREEN_WORKLOAD_CPUS` names CPUs the process may not use (an inner taskset narrowed it) |
+| `WINDOW_BELOW_PROVIDER_RESOLUTION` (warning) | measure, project, run | The root window holds fewer than `min_window_updates` updates of a non-headline provider (a GPU): its domains are left out of per-function energy and the total (`excluded_domains`) |
 | `AFFINITY_SINGLE_CPU` (warning) | measure, project | Measured process allowed on fewer than `min_affinity_cpus` CPUs; `SAMPLER_STARVED` is the fatal symptom |
 | `SAMPLER_GAP` (warning) | measure, project | A reading gap where the policy's `severity` is `warning` (`last_poll` markers); per-function resolution widened to the gap |
 | `PROVIDER_READ_FAILED` (warning) | measure, project | `failed_reads` where `failed_read_severity` is `warning` (`interpolated` markers skip the failed reading) |
@@ -596,9 +649,9 @@ energy, calls and `quality`.
 | `BOUNDARY_READ_HELD` (warning) | measure, run, project, Session | A boundary read answered from a previous read (`providers[].boundary_held`) spanned more than the provider's update interval (`boundary_held_max_ns`), so it misses energy beyond the counter's resolution. Holds within one update period (back-to-back `run --repeat` boundaries) are counted, not warned |
 | `TASK_POWER_INTEGRATED` (warning) | Session | Tasks whose energy integrates sampled power: a provider whose `boundary_source` is `integrated_power`, or an `integrated_power` provider for a task with `shared_boundary` (read while another task was open, so its energy counter was not read) |
 | `TASK_BELOW_RESOLUTION` (warning) | Session | Tasks shorter than `min_run_updates` resolutions of the selected providers |
-| `COARSE_PROVIDER_RESOLUTION` (warning) | run | Mean run shorter than `min_run_updates` update intervals of a slower selected provider (such as a GPU): that provider's share is not resolved |
+| `COARSE_PROVIDER_RESOLUTION` (warning) | run | Mean run shorter than `min_run_updates` update intervals of a non-headline provider (such as a GPU without evidence of use): that provider's share is not resolved |
 | `RUN_POWER_INTEGRATED` (warning) | run | A provider's run energy is integrated from sampled power (`boundary_source: integrated_power`), so it depends on the sampler interval |
-| `OVERLAPPING_THREADS` (warning) | measure, project | Several threads inside instrumented frames at once; each is charged the whole package energy |
+| `OVERLAPPING_THREADS` (warning) | measure, project | Several threads inside instrumented frames at once; the raw window energies each span the whole package energy and overlap, the CPU-weighted (`W_E`) ones do not |
 | `RESOLUTION_UNKNOWN` (warning) | run | The backend reports no provider facts, so `RUN_BELOW_RESOLUTION` is not checked |
 | `SAMPLES_INVALID` (warning) | Monitor | Sample reads failed; the next valid sample's delta spans each gap |
 
@@ -640,7 +693,7 @@ Guidance for valid results:
   The sampler thread runs inside the measured process
   (`AFFINITY_SINGLE_CPU`, and usually `SAMPLER_STARVED`).
 - Keep measured windows several sampling intervals long. Below
-  `min_window_samples` readings the result is `TOTAL_BELOW_RESOLUTION`; for
+  `min_window_updates` provider updates the result is `TOTAL_BELOW_RESOLUTION`; for
   short commands use `run --repeat N --warmup M`.
 - Choose providers with `--sensors` or `measurement.default_sensors` when a
   GPU is present.

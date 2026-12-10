@@ -47,6 +47,8 @@
             "loop_start": "_cg_rt.checkpoint('{checkpoint_id}', '{name}', 'loop_start')",
             "loop_exit": "_cg_rt.checkpoint('{checkpoint_id}', '{name}', 'loop_exit')"
         },
+        "identifier_pattern": "(?!\\d)\\w+",
+        "string_escape": {"\\": "\\\\", "\"": "\\\"", "\n": "\\n"},
         "statement_terminator": ";",
         "comment_prefix": "//"
     },

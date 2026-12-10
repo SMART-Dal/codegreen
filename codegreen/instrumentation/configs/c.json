@@ -27,8 +27,8 @@
             "specifier_nodes": ["type_qualifier", "primitive_type", "sized_type_specifier", "type_identifier", "struct_specifier", "union_specifier", "enum_specifier"],
             "qualifiers": ["const", "volatile"],
             "inline_definition_nodes": ["field_declaration_list", "enumerator_list"],
-            "pointer_node": "pointer_declarator",
-            "function_node": "function_declarator"
+            "function_node": "function_declarator",
+            "result_name": "cg_ret"
         },
         "insertion_rules": {
             "function_enter": {
@@ -55,7 +55,7 @@
         }
     },
     "custom_queries": {
-        "definitions": "(function_definition declarator: (function_declarator declarator: (identifier) @function_name) body: (compound_statement)) @function_def",
+        "definitions": "(function_definition body: (compound_statement)) @function_def",
         "loops": "(for_statement) @loop.for (while_statement) @loop.while (do_statement) @loop.do",
         "returns": "(return_statement) @return"
     },
@@ -89,16 +89,19 @@
         "entry_points": ["main"],
         "import_statement": "#include \"codegreen_runtime.h\"",
         "exit_strategy": "return_rewrite",
+        "record_name_field": "qualified_name",
         "templates": {
-            "function_return_value": "{ {type} cg_ret = {value}; {exit} return cg_ret; }",
+            "function_return_value": "{ {type} {declarator} = {value}; {exit} return {result}; }",
             "function_return_void": "{ {value}; {exit} return; }",
             "function_return_bare": "{ {exit} return; }",
-            "function_enter": "codegreen_checkpoint(\"{checkpoint_id}\", \"{name}\", \"enter\");",
-            "function_exit": "codegreen_checkpoint(\"{checkpoint_id}\", \"{name}\", \"exit\");",
-            "function_return": "codegreen_checkpoint(\"{checkpoint_id}\", \"{name}\", \"exit\");",
+            "function_enter": "codegreen_checkpoint(\"{checkpoint_id}\", \"{qualified_name}\", \"enter\");",
+            "function_exit": "codegreen_checkpoint(\"{checkpoint_id}\", \"{qualified_name}\", \"exit\");",
+            "function_return": "codegreen_checkpoint(\"{checkpoint_id}\", \"{qualified_name}\", \"exit\");",
             "loop_start": "codegreen_checkpoint(\"{checkpoint_id}\", \"{name}\", \"loop_start\");",
             "loop_exit": "codegreen_checkpoint(\"{checkpoint_id}\", \"{name}\", \"loop_exit\");"
         },
+        "identifier_pattern": "[a-zA-Z_~][a-zA-Z0-9_:~]*",
+        "string_escape": {"\\": "\\\\", "\"": "\\\"", "\n": "\\n"},
         "statement_terminator": ";",
         "comment_prefix": "//",
         "runtime_guard_files": [
@@ -145,8 +148,6 @@
     "processing_limits": {
         "max_captures_per_query": 10000,
         "max_lines_for_processing": 50000,
-        "max_function_name_length": 100,
-        "max_identifier_length": 50,
         "max_safety_counter": 10,
         "max_search_window": 50,
         "max_body_text_check": 200,
@@ -161,6 +162,30 @@
         "max_inheritance_depth": 5
     },
     "node_types": {
+        "declarator": {
+            "wrappers": ["function_declarator", "pointer_declarator", "array_declarator", "parenthesized_declarator", "attributed_declarator", "init_declarator"],
+            "names": ["identifier"],
+            "unsupported_names": {}
+        },
+        "parameter_signature": {
+            "literal_types": {"variadic_parameter": "..."},
+            "declarator_field": "declarator",
+            "parameter_types": ["parameter_declaration"],
+            "strip_types": ["identifier"],
+            "tight_punctuation": "*&[](),"
+        },
+        "call_graph": {
+            "call_nodes": {"call_expression": "function"},
+            "callee_nodes": {"identifier": {}, "field_expression": {"receiver": "argument", "name": "field"}},
+            "template_open": "<",
+            "inferred_types": ["auto"],
+            "type_keywords": ["const", "volatile", "struct", "class", "union", "enum", "typename"],
+            "this_types": [],
+            "binding_nodes": ["parameter_declaration", "declaration"],
+            "field_nodes": [],
+            "base_clause_types": [],
+            "type_name_types": []
+        },
         "function_types": [
             "function_definition"
         ],
@@ -215,6 +240,15 @@
         "return_keywords": ["return"]
     },
     "project_config": {
+        "build_outputs": [
+            {"dir": "build", "sibling": ["CMakeLists.txt", "Makefile", "meson.build"]},
+            {"dir": "CMakeFiles"},
+            {"dir": "cmake-build-*"}
+        ],
+        "build_isolation": {
+            "env": {},
+            "shared_caches": ["~/.ccache", "~/.cache/ccache"]
+        },
         "source_patterns": [
             "**/src/**/*.c",
             "**/*.c"

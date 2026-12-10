@@ -122,6 +122,7 @@ jobs:
   test-python:
     name: Unit tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -135,8 +136,17 @@ jobs:
         python-version: ${{ matrix.python-version }}
     - run: sudo apt-get update && sudo apt-get install -y cmake g++ gcc
     - run: pip install ".[dev,all]" tree-sitter-java
-    - name: Run tests (energy-backend tests skip when RAPL/NVML is absent)
+    - name: NEMB native tests (fake providers, no hardware)
+      if: matrix.python-version == '3.12'
+      timeout-minutes: 20
+      run: |
+        cmake -S . -B build-nemb-test -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-nemb-test --target codegreen-nemb nemb-validation-test -j2
+        ctest --test-dir build-nemb-test --output-on-failure
+    - name: Run tests incl. schema conformance of every report kind (energy-backend tests skip when RAPL/NVML is absent)
       run: pytest tests --ignore=tests/test_examples.py -p no:cacheprovider --no-cov
+    - name: Validation programs ship with the installed package
+      run: cd "$RUNNER_TEMP" && python -c "from codegreen.cli.validate import PROGRAMS_DIR as d; assert (d/'python'/'truth.py').is_file() and (d/'java'/'Truth.java').is_file() and (d/'gpu'/'gpu_kernels.py').is_file() and (d.parent/'__init__.py').is_file(), d"
 
   test-linux-wheel:
     name: Test Linux wheel (${{ matrix.python-version }})

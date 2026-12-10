@@ -137,6 +137,9 @@ public:
     void shutdown() override;
     std::string get_name() const override { return "NVIDIA GPU"; }
     
+    /** @brief PIDs NVML lists as compute or graphics processes, per device ("gpu<i>", as the provider's domains); throws when NVML is unusable. */
+    static DeviceProcesses running_processes();
+
     // NVIDIA GPU specific methods
     
     /**

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <atomic>
 #include <map>
+#include <set>
 #include <functional>
 #include <optional>
 #include <cstdint>
@@ -38,6 +39,7 @@ struct EnergyReading {
     uint32_t sample_count{1};                          ///< Samples averaged for this reading
     std::string source_type;                           ///< Hardware component source
     std::string provider_id;                           ///< Unique provider identifier
+    bool valid{true};                                  ///< Set by the coordinator: this provider's read succeeded (id present, energy >= 0)
     
     // CRITICAL: Per-domain measurements - preserve detailed energy breakdown
     std::map<std::string, double> domain_energy_joules; ///< Energy per domain (package, core, dram, etc.)
@@ -189,6 +191,14 @@ public:
     void set_max_consecutive_failures(uint32_t n) { max_consecutive_failures_.store(n); }
     uint32_t max_consecutive_failures() const { return max_consecutive_failures_.load(); }
 
+    // Process evidence: which processes a provider's devices are in use by (GPU process lists). A source is registered
+    // by name and needs no initialized provider, so a launcher can poll it without starting a sampler.
+    using DeviceProcesses = std::map<std::string, std::set<uint32_t>>;  ///< device name -> PIDs using it
+    using ProcessSource = std::function<DeviceProcesses()>;             ///< throws std::runtime_error when the source cannot be read
+    static void register_process_source(const std::string& name, ProcessSource source);
+    /** @brief Every registered source's devices and PIDs; a source that threw is in `errors` (name -> message), never skipped. */
+    static DeviceProcesses running_processes(std::map<std::string, std::string>& errors);
+
     // Factory registration
     using ProviderFactory = std::function<std::unique_ptr<EnergyProvider>()>;
     
@@ -218,17 +228,10 @@ protected:
     }
 };
 
-/**
- * @brief Factory function for creating energy providers
- * @param provider_type Type of provider to create ("intel_rapl", "nvidia_nvml", etc.)
- * @return Unique pointer to created provider, or nullptr if creation failed
- */
-std::unique_ptr<EnergyProvider> create_energy_provider(const std::string& provider_type);
-
 /** @brief What detect_available_providers did with one provider it was asked for. */
 struct ProviderOutcome {
     std::string name;
-    std::string status;         ///< initialized | unavailable | counter_already_read | not_tried (an earlier alternative is used)
+    std::string status;         ///< initialized | unavailable | counter_already_read | disabled | not_tried (an earlier alternative is used)
     std::string counter_group;
     std::string detail;         ///< unavailable: the provider's last log line; counter_already_read: the provider reading it
 };
@@ -239,10 +242,13 @@ struct ProviderOutcome {
  * registry name or alternatives `a|b` (the first that initializes and self-tests is used); it
  * makes unknown names and empty names throw, and items with no working alternative throw after
  * every item was tried. Unset: every registered provider that works. Either way only the first
- * working provider of each EnergyProviderSpec::counter_group is kept. outcomes, when given,
+ * working provider of each EnergyProviderSpec::counter_group is kept. Providers in `disabled`
+ * (measurement.nemb.providers.<name>.enabled false) are never tried: skipped silently when nothing was named, a
+ * strict-selection error (status "disabled") when CODEGREEN_PROVIDERS names one. outcomes, when given,
  * receives one entry per provider named (or registered), in selection order.
  */
-std::map<std::string, std::unique_ptr<EnergyProvider>> detect_available_providers(std::vector<ProviderOutcome>* outcomes = nullptr);
+std::map<std::string, std::unique_ptr<EnergyProvider>> detect_available_providers(std::vector<ProviderOutcome>* outcomes = nullptr,
+                                                                                 const std::set<std::string>& disabled = {});
 
 /**
  * @brief Integrates per-device power samples into cumulative joules (trapezoid rule).

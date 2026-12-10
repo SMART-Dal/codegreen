@@ -24,7 +24,8 @@ from typing import Callable, Optional
 
 from codegreen.analysis import languages
 from codegreen.analysis.metrics import MetricRecord
-from codegreen.analysis.sampling import async_profiler_lib, java_agent_command, java_agent_option, jfr_to_collapsed
+from codegreen.analysis.sampling import (async_profiler_lib, java_agent_command, java_agent_option, jfr_samples, jfr_to_collapsed,
+                                         parse_perf_samples, perf_record_argv, perf_script, perf_script_to_collapsed)
 from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import load_config
 
 PROVIDER = "line_sampler"
@@ -48,6 +49,15 @@ def settings(language: str, options: Optional[dict] = None) -> dict:
 
 
 @dataclass(frozen=True)
+class Recording:
+    """Timed stack samples of one sampled run: samples are (t_ns on CLOCK_MONOTONIC or None when the sampler keeps no
+    time, (pid, tid), thread name, raw frames outermost first, period_ns); roots the (pid, tid) of each process's entry
+    thread."""
+    samples: list
+    roots: frozenset
+
+
+@dataclass(frozen=True)
 class LineAdapter:
     """One language's line sampler. record builds the (argv, env) of a profiled run writing to `out` (a file or a
     directory, as the sampler writes); read returns the collapsed stack files ('frame;frame;... count', outermost first)
@@ -58,6 +68,8 @@ class LineAdapter:
     read: Callable[[Path, dict], list[Path]]
     inspect: Callable[[dict], dict]          # settings -> {"available", "version", "flags": {feature or pass: bool}, "reason"}
     alloc: Optional[Callable[[list[str], Path, dict], tuple[list[str], dict]]] = None
+    recording: Optional[Callable[[Path, dict, dict], Recording]] = None   # (out, settings, {pass, offset_ns, period_ns}) -> timed samples
+    exit_code: Callable[[Path, int], int] = lambda out, rc: rc            # the workload's exit status from the sampler's output and exit
 
     def probe(self, options: Optional[dict] = None) -> dict:
         return self.inspect(settings(self.language, options))
@@ -83,7 +95,15 @@ def command(language: str, argv: list[str], out: Path, rate_hz: Optional[int], o
     if pass_name != "cpu" and pass_name not in s["pass_flags"]:
         raise ValueError(f"{language} sampler has no pass {pass_name!r}; known: {sorted(s['pass_flags'])}")
     flags = [*s["flags"], *(f for name, fl in s["feature_flags"].items() if s.get(name) for f in fl), *s["pass_flags"].get(pass_name, [])]
-    return a.record(list(argv), Path(out), int(rate_hz or s["rate_hz"]), flags, s, dict(os.environ if env is None else env))
+    return a.record(list(argv), Path(out), int(rate_hz or s["rate_hz"]), flags, {**s, "pass": pass_name}, dict(os.environ if env is None else env))
+
+
+def timed(language: str, out: Path, pass_name: str, offset_ns: int, rate_hz: Optional[int] = None, options: Optional[dict] = None) -> Recording:
+    """The timed samples of a sampled run's output for one pass (cpu: on-CPU samples, or the language's wall pass)."""
+    a, s = adapter(language), settings(language, options)
+    if a.recording is None:
+        raise ValueError(f"{language} sampler records no timed samples")
+    return a.recording(Path(out), s, {"pass": pass_name, "offset_ns": offset_ns, "period_ns": 1e9 / int(rate_hz or s["rate_hz"])})
 
 
 def read(language: str, out: Path, options: Optional[dict] = None) -> list[Path]:
@@ -218,8 +238,74 @@ def read_alloc(path: Path) -> list[MetricRecord]:
 
 # Python: py-spy (record --format raw: 'func (file:line);... count'). Allocation hot spots come from a tracemalloc run
 # (codegreen.analysis.pyalloc) of the same command.
+# py-spy's own exit status says nothing about its child (0 whatever the child does, and sometimes 1, "No child process",
+# after a complete recording), so a workload that is a plain Python invocation runs in-process through this driver, which
+# writes its exit status to a file (-1 until it ends, so a workload killed before the end is a failure).
+PY_EXIT_DRIVER = """import os, runpy, sys
+rc, mode, target, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+sys.argv = [target, *args]
+code = 1
+try:
+    if mode == "-m":
+        runpy.run_module(target, run_name="__main__", alter_sys=True)
+    else:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(target)))
+        runpy.run_path(target, run_name="__main__")
+    code = 0
+except SystemExit as e:
+    code = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+finally:
+    open(rc, "w").write(str(code))
+sys.exit(code)
+"""
+
+
+def rc_file(out: Path) -> Path:
+    return Path(out).with_suffix(".rc")
+
+
+def _drive(argv: list[str], out: Path, s: dict) -> list[str]:
+    """argv with a `python script args` or `python -m module args` workload wrapped in PY_EXIT_DRIVER; any other command
+    unchanged (its exit status is then py-spy's)."""
+    py = re.compile(s["interpreter_re"])
+    i = next((i for i, w in enumerate(argv) if py.fullmatch(Path(w).name)), None)
+    rest = argv[i + 1:] if i is not None else []
+    if not rest or not (rest[0] == "-m" and len(rest) > 1 or not rest[0].startswith("-")):
+        return argv
+    mode, target, args = ("-m", rest[1], rest[2:]) if rest[0] == "-m" else ("-", rest[0], rest[1:])
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    rc_file(out).write_text("-1")
+    driver = Path(out).with_suffix(".driver.py")   # a file, not -c: the driver's source would fill py-spy's process frame
+    driver.write_text(PY_EXIT_DRIVER)
+    return [*argv[:i + 1], str(driver), str(rc_file(out)), mode, target, *args]
+
+
 def _pyspy_record(argv: list[str], out: Path, rate_hz: int, flags: list[str], s: dict, env: dict) -> tuple[list[str], dict]:
-    return [os.path.expanduser(s["binary"]), *s["record"], "--rate", str(rate_hz), *flags, "-o", str(out), "--", *argv], env
+    return [os.path.expanduser(s["binary"]), *s["record"], "--rate", str(rate_hz), *flags, "-o", str(out), "--", *_drive(argv, out, s)], env
+
+
+def _pyspy_exit(out: Path, rc: int) -> int:
+    return int(rc_file(out).read_text()) if rc_file(out).exists() else rc
+
+
+_PYSPY_HEAD = re.compile(r'(?:process (?P<pid>\d+):"(?:[^"\\]|\\.)*";)?thread \((?P<tid>\d+)\)(?:: (?P<name>[^;]*))?(?:;(?P<rest>.*))?')
+
+
+def _pyspy_recording(out: Path, s: dict, ctx: dict) -> Recording:
+    """py-spy keeps no sample times (its chrometrace format merges consecutive identical stacks across the samples it
+    skipped as idle, so it cannot say when a thread ran): samples are untimed, each one period. Needs the threads and
+    subprocesses features (`thread (tid): name` and `process pid:` frames); a thread's tid is its OS thread id."""
+    samples, roots = [], set()
+    for line in Path(out).read_text().splitlines():
+        stack, _, n = line.rpartition(" ")
+        m = _PYSPY_HEAD.fullmatch(stack)
+        if not m or not m["pid"]:
+            raise ValueError(f"py-spy line without process and thread frames (record with the threads and subprocesses features): {line[:80]!r}")
+        pid, tid = int(m["pid"]), int(m["tid"])
+        roots.add((pid, pid))
+        frames = tuple(m["rest"].split(";")) if m["rest"] else ()
+        samples += [(None, (pid, tid), m["name"] or "", frames, ctx["period_ns"])] * int(n)
+    return Recording(samples, frozenset(roots))
 
 
 def _pyspy_read(out: Path, s: dict) -> list[Path]:
@@ -252,13 +338,14 @@ def _pyalloc(argv: list[str], out: Path, options: dict) -> tuple[list[str], dict
             "--top", str(int(s["alloc_top"])), "--interval", str(float(s["alloc_interval_s"])), "--", *argv[i + 1:]], env
 
 
-register(LineAdapter("python", _pyspy_record, _pyspy_read, _pyspy_inspect, _pyalloc))
+register(LineAdapter("python", _pyspy_record, _pyspy_read, _pyspy_inspect, _pyalloc, _pyspy_recording, _pyspy_exit))
 
 
 # Java: async-profiler in JFR format (line numbers), converted by jfrconv --lines; JVM options of flags and features
 # go with the agent. async_profiler names the release directory ("" = $CODEGREEN_ASYNC_PROFILER).
 def _jfr_record(argv: list[str], out: Path, rate_hz: int, flags: list[str], s: dict, env: dict) -> tuple[list[str], dict]:
-    agent = java_agent_option(out, round(1e6 / rate_hz), root=os.path.expanduser(s["async_profiler"]), fmt="jfr")
+    agent = java_agent_option(out, round(1e6 / rate_hz), s["pass_events"].get(s["pass"], "cpu"), root=os.path.expanduser(s["async_profiler"]), fmt="jfr")
+    agent = ",".join([agent, *s["pass_agent_options"].get(s["pass"], [])])
     return java_agent_command(argv, " ".join([agent, *flags]), env)
 
 
@@ -279,7 +366,114 @@ def _jfr_inspect(s: dict) -> dict:
     return {"available": True, "version": "", "reason": "", "flags": dict.fromkeys({**s["feature_flags"], **s["pass_flags"]}, True)}
 
 
-register(LineAdapter("java", _jfr_record, _jfr_read, _jfr_inspect))
+def _jfr_recording(out: Path, s: dict, ctx: dict) -> Recording:
+    jfrs = sorted(out.glob("*.jfr"))
+    if not jfrs:
+        raise FileNotFoundError(f"{out}: no JFR recording (agent not loaded into the sampled JVM?)")
+    got = [jfr_samples(j, s["jfr_events"][ctx["pass"]], os.path.expanduser(s["jfr"]), ctx["offset_ns"], ctx["period_ns"], s["root_thread_re"]) for j in jfrs]
+    return Recording([x for smp, _ in got for x in smp], frozenset(r for _, roots in got for r in roots))
+
+
+register(LineAdapter("java", _jfr_record, _jfr_read, _jfr_inspect, None, _jfr_recording))
+
+
+# Native (C, C++): perf on CLOCK_MONOTONIC; frames are bare function names.
+def _perf_bin() -> str:
+    return load_config()["hw_counters"]["perf"]
+
+
+def _perf_line_record(argv: list[str], out: Path, rate_hz: int, flags: list[str], s: dict, env: dict) -> tuple[list[str], dict]:
+    Path(out).mkdir(parents=True, exist_ok=True)
+    cmd = perf_record_argv(argv, s["event"], round(1e9 / rate_hz), Path(out) / "perf.data", _perf_bin())
+    return [*cmd[:cmd.index("--")], *flags, *cmd[cmd.index("--"):]], env
+
+
+def _perf_line_read(out: Path, s: dict) -> list[Path]:
+    return [perf_script_to_collapsed(Path(out) / "perf.data", Path(out) / "perf.collapsed", _perf_bin())]
+
+
+def _perf_line_inspect(s: dict) -> dict:
+    binary = shutil.which(_perf_bin())
+    return {"available": bool(binary), "version": "", "flags": {}, "reason": "" if binary else f"perf binary {_perf_bin()!r} not on PATH"}
+
+
+def _perf_recording(out: Path, s: dict, ctx: dict) -> Recording:
+    samples = [(t, (pid, tid), comm, frames, float(period)) for t, pid, tid, comm, period, frames in parse_perf_samples(perf_script(Path(out) / "perf.data", _perf_bin()))]
+    return Recording(samples, frozenset((pid, pid) for _, (pid, _), *_ in samples))
+
+
+for _lang in ("c", "cpp"):
+    register(LineAdapter(_lang, _perf_line_record, _perf_line_read, _perf_line_inspect, None, _perf_recording))
+
+
+# JavaScript: node's own profiler through NODE_OPTIONS (reaches every node process of the workload).
+_CPUPROFILE = re.compile(r"CPU\.[\d.]+?\.(?P<pid>\d+)\.(?P<tid>\d+)\.\d+\.cpuprofile")
+
+
+def _node_record(argv: list[str], out: Path, rate_hz: int, flags: list[str], s: dict, env: dict) -> tuple[list[str], dict]:
+    Path(out).mkdir(parents=True, exist_ok=True)
+    opts = f"--cpu-prof --cpu-prof-dir={Path(out).resolve()} --cpu-prof-interval={round(1e6 / rate_hz)}"
+    return list(argv), {**env, "NODE_OPTIONS": " ".join(x for x in (env.get("NODE_OPTIONS", ""), opts, *flags) if x)}
+
+
+def _node_read(out: Path, s: dict) -> list[Path]:
+    profiles = sorted(Path(out).glob("*.cpuprofile"))
+    if not profiles:
+        raise FileNotFoundError(f"{out}: no .cpuprofile (node not started, or the workload is not a node process)")
+    collapsed = []
+    for p in profiles:
+        stacks = Counter(";".join(st) for _, _, st in _node_stacks(p))
+        collapsed.append(p.with_suffix(".collapsed"))
+        collapsed[-1].write_text("".join(f"{k} {n}\n" for k, n in stacks.items() if k))
+    return collapsed
+
+
+def _node_frame(cf: dict) -> str:
+    url = cf["url"].removeprefix("file://")
+    return f"{cf['functionName'] or '(anonymous)'} ({url}:{cf['lineNumber'] + 1})" if url else cf["functionName"]
+
+
+def _node_stacks(path: Path) -> list[tuple[int, int, tuple]]:
+    """[(t_ns, node id, frames outermost first)] of a .cpuprofile: V8's startTime and timeDeltas are CLOCK_MONOTONIC
+    microseconds."""
+    d = json.loads(Path(path).read_text())
+    nodes = {n["id"]: n for n in d["nodes"]}
+    parent = {c: n["id"] for n in d["nodes"] for c in n.get("children", [])}
+    cache: dict = {}
+
+    def stack(i: int) -> tuple:
+        if i not in cache:
+            cache[i] = (stack(parent[i]) if i in parent else ()) + ((_node_frame(nodes[i]["callFrame"]),) if i in parent else ())
+        return cache[i]
+    out, t = [], d["startTime"]
+    for i, dt in zip(d["samples"], d["timeDeltas"]):
+        t += dt
+        out.append((t * 1000, i, stack(i)))
+    return out
+
+
+def _node_recording(out: Path, s: dict, ctx: dict) -> Recording:
+    idle, samples, roots = re.compile(s["idle_re"]), [], set()
+    for p in sorted(Path(out).glob("*.cpuprofile")):
+        m = _CPUPROFILE.fullmatch(p.name)
+        pid, tid = int(m["pid"]), int(m["tid"])
+        if tid == 0:
+            roots.add((pid, 0))
+        samples += [(t, (pid, tid), "main" if tid == 0 else f"worker-{tid}", st, ctx["period_ns"]) for t, _, st in _node_stacks(p)
+                    if st and (ctx["pass"] == "wall" or not idle.match(st[-1]))]
+    if not samples and not any(Path(out).glob("*.cpuprofile")):
+        raise FileNotFoundError(f"{out}: no .cpuprofile")
+    return Recording(samples, frozenset(roots))
+
+
+def _node_inspect(s: dict) -> dict:
+    binary = shutil.which(os.path.expanduser(s["binary"]))
+    if not binary:
+        return {"available": False, "version": "", "flags": {}, "reason": f"node binary {s['binary']!r} not on PATH"}
+    return {"available": True, "version": subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30).stdout.strip(), "reason": "", "flags": {}}
+
+
+register(LineAdapter("javascript", _node_record, _node_read, _node_inspect, None, _node_recording))
 
 
 if __name__ == "__main__":   # capability probe: python -m codegreen.analysis.line_sampling <language>

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from codegreen.cli.cli import _rewrite_instrumented_for_standalone
+from codegreen.cli.launcher import _rewrite_instrumented_for_standalone
 from codegreen.instrumentation.language_engine import LanguageEngine
 
 JAVAC = Path("/usr/lib/jvm/java-11-openjdk-amd64/bin/javac")

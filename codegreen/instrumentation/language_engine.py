@@ -25,12 +25,12 @@ from collections import defaultdict
 # Import our new configuration-driven modules
 try:
     from .language_configs import get_language_config_manager
-    from .ast_processor import ASTProcessor, ASTRewriter, ASTEdit, get_indentation_engine
+    from .ast_processor import ASTProcessor, ASTRewriter, ASTEdit, declarator_chain, enclosing_scopes, get_indentation_engine
     from .brace_normaliser import BraceNormaliser
 except ImportError:
     # Fallback for direct execution or testing
     from language_configs import get_language_config_manager
-    from ast_processor import ASTProcessor, ASTRewriter, ASTEdit, get_indentation_engine
+    from ast_processor import ASTProcessor, ASTRewriter, ASTEdit, declarator_chain, enclosing_scopes, get_indentation_engine
     from brace_normaliser import BraceNormaliser
 
 # Import tree-sitter with graceful fallback
@@ -54,6 +54,12 @@ def _syntax_ok_python(code: str) -> bool:
         return True
     except SyntaxError:
         return False
+
+
+def fill_template(template: str, values: Dict[str, str]) -> str:
+    """Fill every `{name}` placeholder in one pass, so inserted text (a path that literally contains `{name}`) is never
+    scanned again. An unknown placeholder raises KeyError."""
+    return re.sub(r'\{(\w+)\}', lambda m: values[m.group(1)], template)
 
 
 @dataclass
@@ -102,158 +108,22 @@ class AnalysisResult:
         return len(self.instrumentation_points)
 
 
-
-
-class ExternalQueryLoader:
-    """
-    Loads high-quality tree-sitter queries from external sources like nvim-treesitter.
-    
-    This ensures we stay in sync with community-maintained, well-tested query patterns
-    instead of maintaining hardcoded queries that can become outdated.
-    """
-    
-    def __init__(self, nvim_treesitter_path: Optional[str] = None, config_manager=None):
-        self.nvim_treesitter_path = nvim_treesitter_path or self._find_nvim_treesitter_path()
-        self.query_cache = {}
-        self._config_manager = config_manager
-    def _find_nvim_treesitter_path(self) -> Optional[str]:
-        """Find nvim-treesitter installation path"""
-        # Try common locations
-        possible_paths = [
-            "third_party/nvim-treesitter",
-            "../third_party/nvim-treesitter", 
-            "nvim-treesitter",
-            "./third_party/nvim-treesitter"
-        ]
-        
-        for path in possible_paths:
-            full_path = Path(path).resolve()
-            if full_path.exists() and (full_path / "queries").exists():
-                return str(full_path)
-        
-        logger.warning("nvim-treesitter not found, using custom_queries from config")
-        return None
-    
-    def get_instrumentation_queries(self, language: str) -> Dict[str, str]:
-        """
-        Get instrumentation-relevant queries for a language from nvim-treesitter.
-        
-        Loads full .scm files and compiles them as complete queries, preserving
-        all patterns, predicates, and metadata from the community-maintained queries.
-        """
-        if language in self.query_cache:
-            return self.query_cache[language]
-        
-        queries = {}
-        
-        if self.nvim_treesitter_path:
-            queries = self._load_nvim_queries(language)
-        
-        # Fallback to built-in queries if external loading fails
-        if not queries:
-            queries = self._get_fallback_queries(language)
-        
-        self.query_cache[language] = queries
-        return queries
-    
-    def _load_nvim_queries(self, language: str) -> Dict[str, str]:
-        """Load full .scm files from nvim-treesitter submodule"""
-        queries = {}
-        query_dir = Path(self.nvim_treesitter_path) / "queries" / language
-        
-        if not query_dir.exists():
-            logger.warning(f"No nvim-treesitter queries for {language}, using custom_queries from config")
-            return {}
-        
-        try:
-            # Automatically discover and load ALL .scm files for comprehensive coverage
-            scm_files = list(query_dir.glob('*.scm'))
-            combined_content = []
-            loaded_files = []
-            
-            # Sort files for consistent ordering (important for reproducible queries)
-            scm_files.sort()
-            
-            for scm_file in scm_files:
-                try:
-                    # Get configurable encoding
-                    if self._config_manager:
-                        global_config = self._config_manager.get_global_config()
-                        encoding = global_config.get('default_encoding', 'utf-8')
-                    else:
-                        encoding = 'utf-8'
-                    content = scm_file.read_text(encoding=encoding)
-                    # Skip empty files
-                    if content.strip():
-                        combined_content.append(f";; From {scm_file.name}\n{content}")
-                        loaded_files.append(scm_file.name)
-                        logger.debug(f"Loaded {scm_file.name} for {language}")
-                except Exception as e:
-                    logger.warning(f"Failed to load {scm_file.name} for {language}: {e}")
-            
-            if combined_content:
-                # Combine all .scm files into one comprehensive query
-                full_query = '\n\n'.join(combined_content)
-                queries['full_query'] = full_query
-                logger.info(f"Loaded comprehensive nvim-treesitter query for {language} from {len(loaded_files)} files: {', '.join(loaded_files)}")
-            else:
-                logger.warning(f"No valid .scm files found for {language}")
-            
-        except Exception as e:
-            logger.warning(f"Failed to load nvim-treesitter queries for {language}: {e}")
-        
-        return queries
-    
-    def get_capture_mapping(self, language: str) -> Dict[str, Dict[str, str]]:
-        """Get capture mapping for a specific language from configuration"""
-        # Get capture mapping from language configuration
-        config_manager = get_language_config_manager()
-        query_config = config_manager.get_query_config(language)
-        capture_mapping = query_config.get('capture_mapping', {})
-        
-        # Convert to the format expected by the engine
-        capture_map = {}
-        for capture_name, point_type in capture_mapping.items():
-            # Determine insertion mode based on point type
-            if 'enter' in point_type:
-                insertion_mode = 'inside_start'
-            elif 'exit' in point_type:
-                insertion_mode = 'before'
-            else:
-                insertion_mode = 'inside_start'
-            
-            # Determine subtype based on capture name
-            if 'function' in capture_name:
-                subtype = 'function'
-            elif 'method' in capture_name:
-                subtype = 'method'
-            elif 'class' in capture_name:
-                subtype = 'class'
-            elif 'loop' in capture_name:
-                subtype = 'loop'
-            else:
-                subtype = 'generic'
-            
-            capture_map[capture_name] = {
-                'type': point_type,
-                'subtype': subtype,
-                'insertion_mode': insertion_mode,
-                'priority': 1
-            }
-        
-        return capture_map
-    
-    
-    def _get_fallback_queries(self, language: str) -> Dict[str, str]:
-        """Fallback queries if external queries are not available"""
-        # Get fallback queries from language configuration
-        config_manager = get_language_config_manager()
-        config = config_manager.get_config(language)
-        if not config:
-            return {}
-        
-        # Return tree-sitter queries from configuration (not regex patterns)
-        return config.custom_queries
+def disambiguated_names(entries: List[Tuple[str, str, Optional[int]]]) -> List[str]:
+    """Record name of each (file, name, decl_line): `name@line` for a name a file repeats, `name@file` for a name
+    several files hold, `name@file@line` for both. A repeat without declaration lines keeps the bare name (merged)."""
+    per_file, files_of = defaultdict(int), defaultdict(set)
+    for file, name, _ in entries:
+        per_file[(file, name)] += 1
+        files_of[name].add(file)
+    out = []
+    for file, name, line in entries:
+        parts = [name]
+        if len(files_of[name]) > 1:
+            parts.append(file)
+        if per_file[(file, name)] > 1 and line is not None:
+            parts.append(str(line))
+        out.append('@'.join(parts))
+    return out
 
 
 class LanguageAgnosticInstrumentationGenerator:
@@ -296,13 +166,17 @@ class LanguageAgnosticInstrumentationGenerator:
         
         # Generate the instrumentation code using manual replacement
         # to avoid issues with literal braces in templates (like Java class_enter)
-        instrumentation_code = template
-        instrumentation_code = instrumentation_code.replace("{checkpoint_id}", point.id)
-        qualified = point.metadata.get('qualified_name', point.name)
-        instrumentation_code = instrumentation_code.replace("{qualified_name}", qualified)
-        instrumentation_code = instrumentation_code.replace("{name}", point.name)
-        instrumentation_code = instrumentation_code.replace("{function_name}", point.name)
-        instrumentation_code = instrumentation_code.replace("{loop_name}", point.name)
+        # Emitted names are written inside the template's string literals: instrumentation_config.string_escape maps
+        # the characters that literal needs escaped, so the runtime sees exactly the recorded name.
+        escape = config.get('string_escape', {})
+
+        def quoted(text: str) -> str:
+            return ''.join(escape.get(c, c) for c in text)
+
+        name = quoted(point.name)
+        instrumentation_code = fill_template(template, {
+            'checkpoint_id': quoted(point.id), 'qualified_name': quoted(point.metadata.get('qualified_name', point.name)),
+            'name': name, 'function_name': name, 'loop_name': name})
         
         # Add statement terminator if needed
         terminator = config.get('statement_terminator', '')
@@ -354,7 +228,6 @@ class LanguageEngine:
         self._parser_lock = Lock()
         self._max_file_size_bytes = max_file_size_mb * 1024 * 1024
         self._parser_timeout_ms = parser_timeout_ms
-        self._external_query_loader = ExternalQueryLoader(config_manager=self._config_manager)
         self._language_agnostic_generator = LanguageAgnosticInstrumentationGenerator()  # Language-agnostic instrumentation
         self._initialize_parsers()
     
@@ -417,9 +290,8 @@ class LanguageEngine:
                         except Exception as e:
                             logger.error(f"Failed to compile custom query '{q_name}' for {lang_id}: {e}")
                 
-                if not self._queries[lang_id]:
-                    msg = f"No valid queries compiled for {lang_id}"
-                    logger.debug(f" {msg}")  # debug, not error -- other languages may not have queries
+                logger.info(f"CodeGreen: {lang_id} instrumentation queries: config custom_queries "
+                            f"({', '.join(self._queries[lang_id]) or 'none'}); nvim-treesitter queries are not consulted")
                 
             except ImportError as e:
                 msg = f"Missing tree-sitter language support for {lang_id}: {e}"
@@ -789,7 +661,7 @@ class LanguageEngine:
         for p in enters:
             start = p.metadata['function_start']
             p.metadata['decl_line'] = lines.get(start)
-            sig = self._parameter_signature(fn_at[start], spec, skip) if spec and start in fn_at else None
+            sig = self._parameter_signature(fn_at[start], spec, skip, language) if spec and start in fn_at else None
             if sig is not None:
                 p.metadata['signature'] = sig
         field = self._config_manager.get_instrumentation_config(language).get('record_name_field')
@@ -803,6 +675,7 @@ class LanguageEngine:
                 logger.warning(f"CodeGreen: {len(group)} functions share the record {name}: " + (
                     "their declaration lines are unknown" if field else "their probes emit the bare name"))
             for p in group:
+                p.metadata['record_base'] = name
                 p.metadata['record_name'] = f"{name}@{p.metadata['decl_line']}" if split else name
                 if split:
                     renamed[p.metadata['function_start']] = p.metadata['record_name']
@@ -813,23 +686,47 @@ class LanguageEngine:
             if p.type.startswith('function_') and p.metadata.get('function_start') in renamed:
                 p.metadata[field] = renamed[p.metadata['function_start']]
 
-    @staticmethod
-    def _parameter_signature(fn: 'Node', spec: Dict[str, Any], skip: set) -> Optional[str]:
-        """`(int, long[], String...)` from a definition's `parameters` field; None when a parameter has no written type.
-        A variadic parameter without a `type` field takes its first named child outside `skip` as the type."""
-        params = fn.child_by_field_name('parameters')
+    def _parameter_signature(self, fn: 'Node', spec: Dict[str, Any], skip: set, language: str) -> Optional[str]:
+        """`(int, long[], String...)` from a definition's parameters; None when a parameter has no written type.
+        Java reads each `type` field (a variadic parameter without one takes its first named child outside `skip`).
+        Where `declarator_field` is configured (C family) a `parameter_types` node is its specifiers plus its declarator
+        with the `strip_types` names removed (`const char *s` -> `const char*`) and any other node (a K&R identifier,
+        a macro) gives None; `literal_types` (named or anonymous nodes) stand for themselves."""
+        dspec = self._config_manager.get_node_types(language).get('declarator')
+        chain = declarator_chain(fn, dspec)[0] if dspec else []
+        params = next((p for p in (n.child_by_field_name('parameters') for n in (*reversed(chain), fn)) if p is not None), None)
         if params is None:
             return None
         types = []
-        for param in (c for c in params.named_children if c.type not in skip):
-            t = param.child_by_field_name('type')
-            if t is None and param.type in spec['variadic_types']:
-                t = next((c for c in param.named_children if c.type not in skip), None)
-            if t is None:
-                return None
-            suffix = param.child_by_field_name(spec['suffix_field'])
-            types.append(' '.join(t.text.decode('utf-8').split()) + spec['variadic_types'].get(param.type, '')
-                         + (''.join(suffix.text.decode('utf-8').split()) if suffix is not None else ''))
+        literal = spec.get('literal_types', {})
+        for param in (c for c in params.children if c.type in literal or c.is_named and c.type not in skip):
+            if param.type in literal:
+                types.append(literal[param.type])
+            elif 'declarator_field' in spec:
+                if param.type not in spec['parameter_types']:
+                    return None
+                decl = param.child_by_field_name(spec['declarator_field'])
+                head = param.text[:decl.start_byte - param.start_byte] if decl is not None else param.text
+                tail = b''
+                if decl is not None:
+                    cuts = sorted((n.start_byte - decl.start_byte, n.end_byte - decl.start_byte)
+                                  for n in self._descendants(decl, tuple(spec['strip_types'])))
+                    pos = 0
+                    for a, b in cuts:
+                        tail += decl.text[pos:a]
+                        pos = b
+                    tail += decl.text[pos:]
+                punct = re.escape(spec['tight_punctuation'])
+                types.append(re.sub(rf'\s*([{punct}])\s*', r'\1', ' '.join((head + tail).decode('utf-8').split())))
+            else:
+                t = param.child_by_field_name('type')
+                if t is None and param.type in spec['variadic_types']:
+                    t = next((c for c in param.named_children if c.type not in skip), None)
+                if t is None:
+                    return None
+                suffix = param.child_by_field_name(spec['suffix_field'])
+                types.append(' '.join(t.text.decode('utf-8').split()) + spec['variadic_types'].get(param.type, '')
+                             + (''.join(suffix.text.decode('utf-8').split()) if suffix is not None else ''))
         return '(' + ', '.join(types) + ')'
 
     def _skip(self, function: str, reason: str) -> None:
@@ -840,12 +737,13 @@ class LanguageEngine:
 
     def _skip_uninstrumented_functions(self, root: 'Node', language: str) -> None:
         """Named functions of a kind no query captures (e.g. JS arrow functions) are refused with a reason."""
-        reasons = self._config_manager.get_node_types(language).get('uninstrumented_function_types', {})
+        node_types = self._config_manager.get_node_types(language)
+        reasons, fields = node_types.get('uninstrumented_function_types', {}), node_types.get('uninstrumented_name_fields', ['name'])
         if not reasons:
             return
         for fn in self._descendants(root, tuple(reasons)):
             holder = fn if fn.child_by_field_name('name') is not None else fn.parent
-            name = holder.child_by_field_name('name') if holder is not None else None
+            name = next((n for n in (holder.child_by_field_name(f) for f in fields) if n is not None), None) if holder is not None else None
             if name is not None:
                 self._skip(name.text.decode('utf-8'), reasons[fn.type])
 
@@ -1045,29 +943,34 @@ class LanguageEngine:
         """Build qualified name by walking up enclosing scopes (classes, namespaces).
 
         Produces ClassName.methodName for Java, Module.ClassName.method for Python,
-        Namespace::Class::func for C++, bare name for C.
+        Namespace::Class::func for C++, bare name for C. A C++ definition outside its class
+        (`void ns::A::f()`) adds the qualifier written in its declarator (node_types.declarator).
         Configured per-language via class_types/namespace_types/scope_separator in ast_config.
         """
         ast_cfg = self._config_manager.get_ast_config(language)
-        scope_types = set(
-            ast_cfg.get('class_types', []) +
-            ast_cfg.get('namespace_types', [])
-        )
-        if not scope_types:
+        if node is None or not (ast_cfg.get('class_types') or ast_cfg.get('namespace_types')):
             return name
-        sep = ast_cfg.get('scope_separator', '.')
-        parts = [name]
-        current = node.parent if node is not None else None
-        while current:
-            if current.type in scope_types:
-                scope_name = self._get_node_name(current, source_code, language)
-                if scope_name:
-                    parts.append(scope_name)
-            current = current.parent
-        if len(parts) == 1:
-            return name
-        parts.reverse()
-        return sep.join(parts)
+        node_types = self._config_manager.get_node_types(language)
+        dspec = node_types.get('declarator')
+        written = declarator_chain(node, dspec)[2] if dspec and node.type in node_types['function_types'] else []
+        return ast_cfg.get('scope_separator', '.').join([*enclosing_scopes(node, ast_cfg, dspec), *written, name])
+
+    def _unresolved_name(self, fn: 'Node', language: str) -> Tuple[str, str]:
+        """(label, reason) for a function whose name cannot be recorded: a declarator form the config lists in
+        node_types.declarator.unsupported_names (destructors, operators) or a name that is not a valid identifier."""
+        node_types = self._config_manager.get_node_types(language)
+        dspec = node_types.get('declarator')
+        if dspec and fn.child_by_field_name('declarator') is not None:
+            _, end, scopes = declarator_chain(fn, dspec)
+            if end is not None and end.type not in dspec['names']:
+                sep = self._config_manager.get_ast_config(language).get('scope_separator', '.')
+                return (sep.join([*scopes, ' '.join(end.text.decode().split())]),
+                        dspec['unsupported_names'].get(end.type, f"declarator '{end.type}' is not supported"))
+            name = end
+        else:
+            name = fn.child_by_field_name('name')
+        label = ' '.join(name.text.decode().split()) if name is not None else fn.text.decode().split('\n')[0].strip()
+        return label, "its name is not a valid identifier"
 
     def _find_parent_definition(self, node: 'Node', language: str) -> Optional['Node']:
         """Find the parent function or class definition node"""
@@ -1101,37 +1004,13 @@ class LanguageEngine:
         # Try 'name' field first
         name_node = node.child_by_field_name('name')
         
-        # For C/C++, try 'declarator' recursively
-        if not name_node and language in ['c', 'cpp']:
-            curr = node.child_by_field_name('declarator')
-            while curr:
-                # If we hit an identifier, that's likely the name
-                if curr.type in ['identifier', 'field_identifier', 'type_identifier']:
-                    name_node = curr
-                    break
-                
-                # Dig deeper into declarators
-                # Common wrappers: function_declarator, pointer_declarator, reference_declarator, array_declarator, parenthesized_declarator
-                next_decl = curr.child_by_field_name('declarator')
-                if next_decl:
-                    curr = next_decl
-                    continue
-                
-                # If no 'declarator' field, maybe it's a qualified_identifier (C++)
-                if curr.type == 'qualified_identifier':
-                    name_node = curr.child_by_field_name('name')
-                    break
-                
-                # If we're at a function_declarator but explicit 'declarator' field lookup failed (unlikely),
-                # or other types.
-                # Just break if we can't go deeper.
-                break
-                
-            if not name_node and curr:
-                # Fallback: if we stopped at a node that IS an identifier type (checked above)
-                if curr.type in ['identifier', 'field_identifier']:
-                    name_node = curr
-        
+        dspec = self._config_manager.get_node_types(language).get('declarator')
+        if not name_node and dspec and node.child_by_field_name('declarator') is not None:
+            end = declarator_chain(node, dspec)[1]
+            if end is None or end.type not in dspec['names']:
+                return ""
+            name_node = end
+
         if not name_node: name_node = node
         
         text = self._extract_text_from_node(name_node, source_code, language)
@@ -1210,6 +1089,10 @@ class LanguageEngine:
             if not name:
                 name = self._get_node_name(target_def_node, source_code, language)
             
+            if not name and capture_config['type'] == 'function_enter':
+                self._skip(*self._unresolved_name(target_def_node, language))
+                return None
+
             if not name:
                 name = capture_name.replace('.', '_')
             
@@ -1276,9 +1159,12 @@ class LanguageEngine:
                             insertion_point = body_node.start_point
                             insertion_byte = body_node.start_byte
                     else:
-                        # No body found - likely a prototype or declaration
+                        # No frame-holding body: a prototype, or a body form the config lists with a reason
                         if capture_config['type'] in ['function_enter']:
-                            logger.debug(f"     No body found for function {name}, skipping (likely prototype)")
+                            body = def_node.child_by_field_name('body')
+                            reasons = self._config_manager.get_node_types(language).get('unsupported_bodies', {})
+                            if body is not None and body.type in reasons:
+                                self._skip(qualified_name, reasons[body.type])
                             return None
                         
                         insertion_point = def_node.start_point
@@ -1525,7 +1411,7 @@ class LanguageEngine:
                     text = self._extract_text_from_node(name_node, source_code)
                 break
         
-        if name_node and not self._is_valid_identifier(text):
+        if name_node and not self._is_valid_identifier(text, language):
             return (None, None, None, None, {})
         
         name = text or query_name
@@ -1909,12 +1795,6 @@ class LanguageEngine:
             
             text = node.text.decode('utf-8', errors='replace').strip()
             
-            # Additional validation for function/method names
-            limits = self._config_manager.get_processing_limits(language)
-            max_name_length = limits.get('max_function_name_length', 100)
-            if len(text) > max_name_length:  # Function names shouldn't be extremely long
-                return ""
-            
             # Check for malformed content (like containing newlines in function names)
             if '\n' in text and len(text.split('\n')) > 2:
                 # If it's multi-line, try to extract just the identifier
@@ -1934,23 +1814,12 @@ class LanguageEngine:
         except Exception:
             return ""
     
-    def _is_valid_identifier(self, text: str, language: str = "python") -> bool:
+    def _is_valid_identifier(self, text: str, language: str) -> bool:
         """Check if text is a valid identifier for function/method names"""
         if not text:
             return False
         
-        # Basic identifier validation
-        
-        if language in ('c', 'cpp'):
-            if not re.match(r'^[a-zA-Z_~][a-zA-Z0-9_:~]*$', text):
-                return False
-        elif not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', text):
-            return False
-        
-        # Reject overly long names (likely extraction errors)
-        limits = self._config_manager.get_processing_limits(language)
-        max_identifier_length = limits.get('max_identifier_length', 50)
-        if len(text) > max_identifier_length:
+        if not re.fullmatch(self._config_manager.get_instrumentation_config(language)['identifier_pattern'], text):
             return False
         
         # Reject names with common syntax elements that indicate parsing errors
@@ -2342,7 +2211,7 @@ class LanguageEngine:
                 return f"'{n.type}': {bad[n.type]}"
             stack.extend(c for c in n.children if c.type not in bounds)
         if self._config_manager.get_instrumentation_config(language).get('exit_strategy') == 'return_rewrite':
-            if self._return_type_text(function_node, language) is None:
+            if self._return_declaration(function_node, language) is None:
                 return "its return type cannot be written as the declaration that holds the returned value"
             hidden = next((n.text.decode() for n in self._descendants(body_node, ('identifier',))
                            if n.text.decode() in self._macros_that_return(function_node, language)), None)
@@ -2374,26 +2243,34 @@ class LanguageEngine:
                 and keywords & set(re.findall(r'\w+', d.child_by_field_name('value').text.decode()))}
         return self._returning_macros
 
-    def _return_type_text(self, function_node: 'Node', language: str) -> Optional[str]:
-        """Declared return type of a C-family function (specifiers plus pointer declarators), else None."""
+    def _return_declaration(self, function_node: 'Node', language: str) -> Optional[Tuple[str, str]]:
+        """(specifiers, declarator) of a variable holding a C-family function's return value: the specifiers before the
+        definition's declarator and its declarator text with the name-bearing function_declarator replaced by the
+        result name (`int *f(int)` -> `int`, `*cg_ret`; `int (*g(int))(char)` -> `int`, `(*cg_ret)(char)`). None
+        when the type cannot be written as a declaration, including when the parser met something it could not read
+        (a macro specifier such as `static INLINE double f()`) before the declarator."""
         cfg = self._config_manager.get_ast_config(language)['return_type']
         declarator = function_node.child_by_field_name('declarator')
+        before = function_node.prev_sibling
+        if before is not None and before.has_error and before.type not in self._config_manager.get_node_types(language)['function_types']:
+            return None
         parts = []
         for c in function_node.children:
             if c == declarator:
                 break
+            if c.type == 'ERROR' or c.has_error:
+                return None
             if c.type in cfg['specifier_nodes'] and (c.type != 'type_qualifier' or c.text.decode() in cfg['qualifiers']):
                 if any(g.type in cfg['inline_definition_nodes'] for g in c.children):
                     return None
                 parts.append(c.text.decode())
-        while declarator is not None and declarator.type == cfg['pointer_node']:
-            inner = declarator.child_by_field_name('declarator')
-            parts.append(declarator.text[:inner.start_byte - declarator.start_byte].decode().strip())
-            declarator = inner
-        if not parts or declarator is None or declarator.type != cfg['function_node']:
+        dspec = self._config_manager.get_node_types(language)['declarator']
+        chain, name, _ = declarator_chain(function_node, dspec)
+        if not parts or not chain or chain[-1].type != cfg['function_node'] or name is None or name.type not in dspec['names']:
             return None
-        name = declarator.child_by_field_name('declarator')
-        return ' '.join(parts) if name is not None and name.type == 'identifier' else None
+        text = declarator.text
+        a, b = chain[-1].start_byte - declarator.start_byte, chain[-1].end_byte - declarator.start_byte
+        return ' '.join(parts), (text[:a] + cfg['result_name'].encode() + text[b:]).decode()
 
     def _wrap_frame(self, rewriter: ASTRewriter, source_code: str, enter: InstrumentationPoint,
                     exit_point: InstrumentationPoint, language: str) -> None:
@@ -2404,10 +2281,9 @@ class LanguageEngine:
         indent = first_line[:len(first_line) - len(first_line.lstrip())]
         unit = '\t' if indent.startswith('\t') else ' ' * self._config_manager.get_formatting_config(language).get('indent_size', 4)
         template = self._config_manager.get_instrumentation_config(language)['templates']['function_frame']
-        text = (template.replace('{indent}', indent).replace('{unit}', unit)
-                .replace('{enter}', gen.generate_instrumentation(enter, language))
-                .replace('{exit}', gen.generate_instrumentation(exit_point, language)))
-        prefix, _, suffix = text.partition('{body}')
+        values = {'indent': indent, 'unit': unit, 'enter': gen.generate_instrumentation(enter, language),
+                  'exit': gen.generate_instrumentation(exit_point, language)}
+        prefix, suffix = (fill_template(part, values) for part in template.split('{body}'))
         indented = self._config_manager.get_node_types(language).get('indentation_sensitive')
         rewriter.wrap_range(start, end, start, end, prefix, suffix, f"frame:{enter.name}", unit if indented else '')
 
@@ -2417,11 +2293,13 @@ class LanguageEngine:
         stmt = point.node
         templates = self._config_manager.get_instrumentation_config(language)['templates']
         value = next((c for c in stmt.named_children if c.type not in self._config_manager.get_node_types(language)['comment_types']), None)
-        rtype = self._return_type_text(self._find_parent_function(stmt, language), language)
-        key = 'function_return_bare' if value is None else 'function_return_void' if rtype == 'void' else 'function_return_value'
-        text = templates[key].replace('{type}', rtype).replace(
-            '{exit}', self._language_agnostic_generator.generate_instrumentation(point, language))
-        prefix, _, suffix = text.partition('{value}')
+        rtype, declarator = self._return_declaration(self._find_parent_function(stmt, language), language)
+        result = self._config_manager.get_ast_config(language)['return_type']['result_name']
+        key = ('function_return_bare' if value is None else 'function_return_void'
+               if (rtype, declarator) == ('void', result) else 'function_return_value')
+        values = {'type': rtype, 'declarator': declarator, 'result': result,
+                  'exit': self._language_agnostic_generator.generate_instrumentation(point, language)}
+        prefix, suffix = (fill_template(part, values) for part in templates[key].partition('{value}')[::2])
         keep = (stmt.start_byte, stmt.start_byte) if value is None else (value.start_byte, value.end_byte)
         rewriter.wrap_range(stmt.start_byte, stmt.end_byte, *keep, prefix, suffix, f"return:{point.name}")
 

@@ -14,7 +14,8 @@
         "class_types": [
             "class_declaration",
             "interface_declaration",
-            "enum_declaration"
+            "enum_declaration",
+            "record_declaration"
         ],
         "namespace_types": [],
         "scope_separator": ".",
@@ -98,6 +99,8 @@
             "loop_start": "CodeGreenRuntime.checkpoint(\"{checkpoint_id}\", \"{name}\", \"loop_start\");",
             "loop_exit": "CodeGreenRuntime.checkpoint(\"{checkpoint_id}\", \"{name}\", \"loop_exit\");"
         },
+        "identifier_pattern": "(?!\\d)[\\w$]+",
+        "string_escape": {"\\": "\\\\", "\"": "\\\"", "\n": "\\n"},
         "statement_terminator": ";",
         "comment_prefix": "//",
         "runtime_guard_files": [
@@ -143,8 +146,6 @@
     "processing_limits": {
         "max_captures_per_query": 10000,
         "max_lines_for_processing": 50000,
-        "max_function_name_length": 100,
-        "max_identifier_length": 50,
         "max_safety_counter": 10,
         "max_search_window": 50,
         "max_body_text_check": 200,
@@ -176,7 +177,8 @@
         "class_types": [
             "class_declaration",
             "interface_declaration",
-            "enum_declaration"
+            "enum_declaration",
+            "record_declaration"
         ],
         "loop_types": [
             "for_statement",
@@ -216,7 +218,8 @@
             "constructor_declaration",
             "class_declaration",
             "interface_declaration",
-            "enum_declaration"
+            "enum_declaration",
+            "record_declaration"
         ],
         "if_statement_types": [
             "if_statement"
@@ -250,6 +253,15 @@
         "indentation_sensitive": false
     },
     "project_config": {
+        "build_outputs": [
+            {"dir": "target", "sibling": ["pom.xml"]},
+            {"dir": "build", "sibling": ["build.gradle", "build.gradle.kts"]},
+            {"dir": ".gradle"}
+        ],
+        "build_isolation": {
+            "env": {"GRADLE_OPTS": "-Dorg.gradle.caching=false"},
+            "shared_caches": ["~/.m2/repository", "~/.gradle/caches"]
+        },
         "source_patterns": [
             "**/src/main/java/**/*.java"
         ],
@@ -294,11 +306,33 @@
                 "CODEGREEN_RAPL_ZONE": "intel-rapl:\\d+",
                 "CODEGREEN_RAPL_SUPERSET": "{config:measurement.nemb.providers.intel_rapl.superset_zone}",
                 "CODEGREEN_RAPL_DISJOINT": "{config:measurement.nemb.providers.intel_rapl.disjoint_subzone}",
-                "CODEGREEN_RAPL_POLL_US": "1000"
+                "CODEGREEN_RAPL_POLL_MS": "{config:measurement.java_poller.interval_ms}",
+   "CODEGREEN_RAPL_MAX_CONSECUTIVE_FAILURES": "{config:measurement.nemb.coordinator.max_consecutive_failures}",
+   "CODEGREEN_GAP_THRESHOLD_FACTOR": "{config:measurement.report.validity.gap_threshold_factor}",
+   "CODEGREEN_GAP_EDGES_FACTOR": "{config:measurement.report.validity.gap_histogram_edges_factor}",
+   "CODEGREEN_PROBE_SLOPE_UPDATES": "{config:instrumentation.probe.slope_updates}",
+   "CODEGREEN_PROBE_CPU_SLOPE_MS": "{config:instrumentation.probe.cpu_slope_ms}",
+   "CODEGREEN_PROBE_CPU_TRACK_POLLS": "{config:instrumentation.probe.cpu_track_polls}",
+   "CODEGREEN_CALIBRATION_ENABLED": "{config:instrumentation.calibration.enabled}",
+   "CODEGREEN_CALIBRATION_PAIRS": "{config:instrumentation.calibration.pairs}",
+   "CODEGREEN_CALIBRATION_RESOLUTION_CHANGES": "{config:instrumentation.calibration.resolution_changes}",
+   "CODEGREEN_CALIBRATION_BLOCKS": "{config:instrumentation.calibration.blocks}",
+   "CODEGREEN_CALIBRATION_NAMESPACE": "{config:instrumentation.calibration.marker_namespace}"
             }
         },
         "source_root_markers": [
             "src/main/java"
         ]
+    },
+    "launch_config": {
+        "_comment": "codegreen measure: the entry type of a file is its first top-level class_types node declaring a method_type named entry_method with the entry_modifier modifier (modifiers_type > modifier), qualified by the package_type node's name (package_name_types). The instrumented file is written as <public type>.java (the file of the top-level type carrying the public modifier, else the entry type) and run as <package>.<entry type> with the compile output directory on the classpath.",
+        "modifiers_type": "modifiers",
+        "public_type": "public",
+        "entry_modifier": "static",
+        "method_type": "method_declaration",
+        "entry_method": "main",
+        "name_field": "name",
+        "package_type": "package_declaration",
+        "package_name_types": ["scoped_identifier", "identifier"]
     }
 }

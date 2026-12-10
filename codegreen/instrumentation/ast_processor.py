@@ -36,6 +36,58 @@ class InsertionError(RuntimeError):
     """
 
 
+def scope_text(node: Node, spec: Optional[Dict[str, Any]]) -> str:
+    """Written name of a scope node: whitespace collapsed, and for a node type in spec['scope_names'] (a template
+    instantiation, `Box<T>`) the text of its named child (`Box`), so every member of one template shares a qualifier."""
+    inner = (spec or {}).get('scope_names', {}).get(node.type)
+    named = node.child_by_field_name(inner) if inner else None
+    return ' '.join((named if named is not None else node).text.decode().split())
+
+
+def enclosing_scopes(node: Node, ast_cfg: Dict[str, Any], spec: Optional[Dict[str, Any]]) -> List[str]:
+    """Names of the named class and namespace scopes around `node`, outermost first. A definition directly under a
+    node type in ast_cfg['scope_exempt_parents'] (a C++ friend definition) belongs to the enclosing namespace, not the class."""
+    classes = set(ast_cfg.get('class_types', []))
+    types = classes | set(ast_cfg.get('namespace_types', []))
+    if node.parent is not None and node.parent.type in ast_cfg.get('scope_exempt_parents', []):
+        types -= classes
+    out, p = [], node.parent
+    while p is not None:
+        name = p.child_by_field_name('name') if p.type in types else None
+        if name is not None:
+            out.append(scope_text(name, spec))
+        p = p.parent
+    return out[::-1]
+
+
+def declarator_walk(start: Optional[Node], spec: Dict[str, Any]) -> Tuple[List[Node], Optional[Node], List[str]]:
+    """Walk a C-family declarator (node_types.declarator): (wrapper nodes outermost first, the node the walk ended on,
+    qualifier texts outermost first). The end node is the name when its type is in spec['names'], else a form the
+    config does not support. `int (*f(int))(char)` ends on `f` with the inner function_declarator last in the chain."""
+    qualified = spec.get('qualified', {})
+    follow = {*spec['wrappers'], *spec['names'], *qualified}
+    chain, scopes, node = [], [], start
+    while node is not None and node.type not in spec['names']:
+        if node.type in qualified:
+            scope_field, name_field = qualified[node.type]
+            scope = node.child_by_field_name(scope_field)
+            if scope is not None:
+                scopes.append(scope_text(scope, spec))
+            node = node.child_by_field_name(name_field)
+        elif node.type in spec['wrappers']:
+            chain.append(node)
+            inner = node.child_by_field_name('declarator')
+            node = inner if inner is not None else next((c for c in node.named_children if c.type in follow), None)
+        else:
+            break
+    return chain, node, scopes
+
+
+def declarator_chain(fn: Node, spec: Dict[str, Any]) -> Tuple[List[Node], Optional[Node], List[str]]:
+    """declarator_walk from a definition's `declarator` field."""
+    return declarator_walk(fn.child_by_field_name('declarator'), spec)
+
+
 @dataclass
 class IndentationInfo:
     """Information about indentation at a specific position."""
@@ -675,10 +727,9 @@ class ASTProcessor:
 
 class TreeSitterIndentationEngine:
     """
-    Professional indentation engine using nvim-treesitter queries.
-    
-    This engine provides language-agnostic indentation by leveraging the
-    comprehensive indentation rules maintained by the nvim-treesitter community.
+    Indentation engine. The indentation source is explicit: `instrumentation.indent_queries_path` in config.json (an
+    nvim-treesitter checkout) or, when it is null, the source file's own line-based indentation. The working directory
+    and the state of `third_party/nvim-treesitter` never change the output. The source is logged once per language.
     """
     
     def __init__(self, nvim_treesitter_path: Optional[str] = None):
@@ -686,9 +737,11 @@ class TreeSitterIndentationEngine:
         Initialize the indentation engine.
         
         Args:
-            nvim_treesitter_path: Path to nvim-treesitter directory. If None, will auto-detect.
+            nvim_treesitter_path: Path to nvim-treesitter directory. If None, config.json's instrumentation.indent_queries_path.
         """
-        self.nvim_treesitter_path = nvim_treesitter_path or self._find_nvim_treesitter_path()
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import load_config
+        self.nvim_treesitter_path = nvim_treesitter_path or load_config()["instrumentation"]["indent_queries_path"]
+        self.logged_sources: set = set()
         self.language_parsers: Dict[str, Parser] = {}
         self.indentation_queries: Dict[str, Query] = {}
         self.indent_cache: Dict[str, IndentationInfo] = {}
@@ -698,29 +751,12 @@ class TreeSitterIndentationEngine:
         self.default_indent_size = global_config.get('default_indent_size', 4)
         self.supported_languages = set(global_config.get('supported_languages', ['python', 'c', 'cpp', 'java', 'javascript']))
         
-        logger.info(f" TreeSitterIndentationEngine initialized with nvim-treesitter at: {self.nvim_treesitter_path}")
+        logger.info(f"CodeGreen: indentation queries: {self.nvim_treesitter_path or 'none (instrumentation.indent_queries_path is null)'}")
     
     def _get_global_config(self) -> Dict[str, Any]:
         """Get global configuration values."""
         config_manager = get_language_config_manager()
         return config_manager.get_global_config()
-    
-    def _find_nvim_treesitter_path(self) -> Optional[str]:
-        """Auto-detect nvim-treesitter path."""
-        potential_paths = [
-            "third_party/nvim-treesitter",
-            "../third_party/nvim-treesitter",
-            "../../third_party/nvim-treesitter"
-        ]
-        
-        for path_str in potential_paths:
-            path = Path(path_str)
-            if path.exists() and (path / "queries").exists():
-                logger.debug(f" Found nvim-treesitter at: {path.absolute()}")
-                return str(path.absolute())
-        
-        logger.warning("  Could not auto-detect nvim-treesitter path")
-        return None
     
     def get_parser(self, language: str) -> Optional[Parser]:
         """Get or create a parser for the specified language."""
@@ -735,20 +771,23 @@ class TreeSitterIndentationEngine:
         
         return self.language_parsers.get(language)
     
+    def _indent_source(self, language: str, source: str) -> None:
+        if language not in self.logged_sources:
+            self.logged_sources.add(language)
+            logger.info(f"CodeGreen: {language} indentation source: {source}")
+
     def load_indentation_queries(self, language: str) -> Optional[Query]:
         """Load indentation queries for a language from nvim-treesitter."""
         if language in self.indentation_queries:
             return self.indentation_queries[language]
         
         if not self.nvim_treesitter_path:
-            logger.warning(f"  No nvim-treesitter path available for loading {language} indentation queries")
-            return None
+            return self._indent_source(language, "line-based (no indent_queries_path)")
         
         query_file = Path(self.nvim_treesitter_path) / "queries" / language / "indents.scm"
         
         if not query_file.exists():
-            logger.warning(f"  No indentation queries found for {language} at {query_file}")
-            return None
+            raise FileNotFoundError(f"instrumentation.indent_queries_path has no {language} indentation queries at {query_file}")
         
         try:
             # Get configurable encoding

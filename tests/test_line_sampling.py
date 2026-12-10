@@ -53,7 +53,8 @@ def test_empty_recordings_and_unknown_languages_fail_loud(tmp_path):
 def test_command_adds_features_and_pass_flags_and_refuses_unknown_passes(tmp_path):
     argv, env = ls.command("python", ["python3", "w.py"], tmp_path / "o.raw", 97, {"native": True}, "idle", env={"A": "1"})
     assert argv[:5] == ["py-spy", "record", "--format", "raw", "--full-filenames"] and "--native" in argv and "--idle" in argv
-    assert argv[-3:] == ["--", "python3", "w.py"] and "--gil" not in argv and env == {"A": "1"}
+    assert argv[argv.index("--") + 1:] == ["python3", str(tmp_path / "o.driver.py"), str(tmp_path / "o.rc"), "-", "w.py"]
+    assert "--gil" not in argv and env == {"A": "1"} and ls.adapter("python").exit_code(tmp_path / "o.raw", 0) == -1
     argv, _ = ls.command("python", ["python3", "w.py"], tmp_path / "o.raw", None, {"binary": "/opt/py-spy"}, "cpu")
     assert argv[0] == "/opt/py-spy" and "--native" not in argv and argv[argv.index("--rate") + 1] == str(ls.settings("python")["rate_hz"])
     with pytest.raises(ValueError, match="no pass 'perf'"):
@@ -138,3 +139,43 @@ def test_java_lines_come_from_the_config_frame_grammar_as_common_schema_records(
         ls.read("java", tmp_path / "empty", {"async_profiler": root})
     assert ls.capabilities("java", {"async_profiler": root})["available"]
     assert not ls.capabilities("java", {"async_profiler": str(tmp_path)})["available"]
+
+
+def test_python_workload_runs_through_the_exit_driver_and_its_status_is_read_from_the_rc_file(tmp_path):
+    s = ls.settings("python")
+    out = tmp_path / "o.raw"
+    assert ls._drive(["python3", "-m", "pkg.mod", "x"], out, s)[1:] == [str(tmp_path / "o.driver.py"), str(tmp_path / "o.rc"), "-m", "pkg.mod", "x"] and ls.rc_file(out).read_text() == "-1"
+    assert ls._drive(["bash", "-c", "true"], out, s) == ["bash", "-c", "true"] and ls._drive(["python3", "-c", "1"], out, s) == ["python3", "-c", "1"]
+    script = tmp_path / "w.py"
+    script.write_text("import sys\nsys.exit(int(sys.argv[1]))\n")
+    for arg, code in (("0", 0), ("3", 3)):
+        argv = ls._drive(["python3", str(script), arg], out, s)
+        assert subprocess.run(argv).returncode == code and ls.adapter("python").exit_code(out, 0) == code
+    ls.rc_file(out).write_text("-1")
+    assert ls.adapter("python").exit_code(out, 0) == -1
+
+
+def test_pyspy_threads_and_processes_become_untimed_samples_keyed_by_pid_and_tid(tmp_path):
+    raw = tmp_path / "o.raw"
+    raw.write_text('process 7:"python w.py";thread (71): worker;f (/p/a.py:3);g (/p/a.py:9) 2\nprocess 7:"python w.py";thread (7): MainThread;f (/p/a.py:3) 1\n')
+    rec = ls.adapter("python").recording(raw, ls.settings("python"), {"pass": "cpu", "offset_ns": 0, "period_ns": 10})
+    assert len(rec.samples) == 3 and rec.roots == {(7, 7)} and rec.samples[0] == (None, (7, 71), "worker", ("f (/p/a.py:3)", "g (/p/a.py:9)"), 10)
+    raw.write_text("f (/p/a.py:3) 1\n")
+    with pytest.raises(ValueError, match="threads and subprocesses"):
+        ls.adapter("python").recording(raw, ls.settings("python"), {"pass": "cpu", "offset_ns": 0, "period_ns": 10})
+
+
+def test_node_cpuprofiles_become_timed_samples_and_the_idle_leaf_belongs_to_the_wall_pass_only(tmp_path):
+    prof = {"startTime": 1_000_000, "timeDeltas": [1000, 1000, 1000], "samples": [3, 4, 3],
+            "nodes": [{"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1}, "children": [2]},
+                      {"id": 2, "callFrame": {"functionName": "main", "url": "file:///p/a.js", "lineNumber": 0}, "children": [3, 4]},
+                      {"id": 3, "callFrame": {"functionName": "hot", "url": "file:///p/a.js", "lineNumber": 4}},
+                      {"id": 4, "callFrame": {"functionName": "(idle)", "url": "", "lineNumber": -1}}]}
+    (tmp_path / "CPU.20260101.000000.55.0.001.cpuprofile").write_text(json.dumps(prof))
+    s = ls.settings("javascript")
+    cpu = ls._node_recording(tmp_path, s, {"pass": "cpu", "period_ns": 5})
+    assert cpu.roots == {(55, 0)} and [x[0] for x in cpu.samples] == [1_001_000_000, 1_003_000_000]
+    assert cpu.samples[0][1:] == ((55, 0), "main", ("main (/p/a.js:1)", "hot (/p/a.js:5)"), 5)
+    assert len(ls._node_recording(tmp_path, s, {"pass": "wall", "period_ns": 5}).samples) == 3
+    with pytest.raises(FileNotFoundError):
+        ls._node_recording(tmp_path / "none", s, {"pass": "cpu", "period_ns": 5})

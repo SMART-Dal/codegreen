@@ -1,8 +1,12 @@
+import json
 import sys
 import types
+from pathlib import Path
 
+import jsonschema
 import pytest
 
+from codegreen import schemas
 from codegreen.analysis import gpu_metrics as gm
 from codegreen.analysis.metrics import Availability, MetricRecord, MetricUnavailable, Registry
 
@@ -126,3 +130,153 @@ def test_peaks_are_host_data_and_fail_loud_when_undeclared(monkeypatch):
         gm.peaks("NVIDIA RTX 5000 Ada Generation")
     monkeypatch.setattr(gm, "config", lambda: {"peaks": {"G": {"dram_gbps": 1.0, "source": "datasheet"}}})
     assert gm.peaks("G")["source"] == "datasheet"
+
+
+S = 10**9
+GA = pytest.importorskip("codegreen.analysis.gpu_attribution")
+
+
+def attr(series, kernels, idle_w=10.0, **kw):
+    return GA.gpu_kernel_energy(series, kernels, idle_w, **{"max_outside_fraction": 0.1, **kw})
+
+
+def test_gpu_energy_splits_dynamic_by_busy_ns_static_by_root_wall_and_closes_the_identity():
+    series = [(0, 0.0), (S, 30.0), (2 * S, 100.0), (3 * S, 120.0), (4 * S, 130.0)]
+    kernels = [(0, S, ("main", "a")), (S, S // 2, ("main", "b")), (S, S // 4, ("main", "c")), (3 * S, S, ())]
+    root = [(S // 2, ("main", "a")), (3 * S // 2, ("main", "b")), (5 * S // 2, ("main",)), (7 * S // 2, ())]
+    r = attr(series, kernels, root_samples=root)
+    run, m = r["run"], r["methods"]
+    assert (run["energy_j"], run["dyn_j"], run["static_j"]) == (130.0, 90.0, 40.0) and run["intervals_without_kernel"] == 1
+    assert (m["a"]["dyn_self_j"], m["b"]["dyn_self_j"], m["c"]["dyn_self_j"]) == pytest.approx((20.0, 40.0, 20.0))
+    assert m["main"]["dyn_self_j"] == 0.0 and m["main"]["dyn_total_j"] == pytest.approx(80.0) and m["main"]["busy_ns"] == 0
+    assert m["b"]["busy_ns"] == S // 2 and m["c"]["kernels"] == 1 and m["a"]["self_share"] == pytest.approx(20 / 90)
+    assert run["unattributed_dyn_j"] == pytest.approx(10.0) and run["unattributed_static_j"] == pytest.approx(10.0)
+    assert (m["a"]["static_self_j"], m["main"]["static_self_j"], m["main"]["static_total_j"]) == pytest.approx((10.0, 10.0, 30.0))
+    assert run["attribution_pct"] == pytest.approx(100 * 80 / 90) and run["valid"] and run["flags"] == []
+    assert jsonschema.Draft202012Validator(schemas.load("gpu_attribution")).is_valid(json.loads(json.dumps(r)))
+
+
+def test_gpu_kernel_crossing_intervals_gets_each_overlap_and_overlapping_kernels_share_by_busy_time():
+    series = [(0, 0.0), (S, 20.0), (2 * S, 60.0)]
+    r = attr(series, [(S // 2, S, ("k",))], idle_w=0.0)
+    assert r["methods"]["k"]["dyn_self_j"] == pytest.approx(60.0) and r["methods"]["k"]["busy_ns"] == S
+    r = attr(series, [(0, 2 * S, ("x",)), (S, S, ("y",)), (S, S // 3, ("z",))], idle_w=0.0)
+    m = r["methods"]
+    assert m["x"]["dyn_self_j"] == pytest.approx(20.0 + 40.0 * 3 / 7) and m["y"]["dyn_self_j"] == pytest.approx(40.0 * 3 / 7)
+    assert m["z"]["dyn_self_j"] == pytest.approx(40.0 / 7) and sum(v["dyn_self_j"] for v in m.values()) == pytest.approx(60.0)
+    assert r["run"]["flags"] == [GA.STATIC_RUN_LEVEL_ONLY] and r["run"]["unattributed_static_j"] == 0.0
+
+
+def test_gpu_no_sample_or_kernel_leaves_energy_unattributed_and_negative_intervals_stay_signed():
+    series = [(0, 0.0), (S, 5.0), (2 * S, 3.0), (3 * S, 13.0)]
+    r = attr(series, [(2 * S, S, ("k",))], idle_w=2.0, root_samples=[(2 * S + 1, ("m",))])
+    run = r["run"]
+    assert run["negative_intervals"] == 1 and run["negative_dyn_intervals"] == 1 and not run["valid"] and run["invalid_reason"] == "negative_energy"
+    assert run["unattributed_dyn_j"] == pytest.approx(3.0 + -4.0) and r["methods"]["k"]["dyn_self_j"] == pytest.approx(8.0)
+    assert run["unattributed_static_j"] == pytest.approx(4.0) and r["methods"]["m"]["static_self_j"] == pytest.approx(2.0)
+    assert run["dyn_j"] + run["static_j"] == pytest.approx(run["energy_j"])
+
+
+def test_gpu_attribution_refuses_missing_idle_unaligned_clocks_and_flags_clipped_kernels():
+    series = [(0, 0.0), (S, 10.0)]
+    with pytest.raises(ValueError, match="idle_w"):
+        attr(series, [], idle_w=None)
+    with pytest.raises(ValueError, match="clocks not aligned"):
+        attr(series, [(5 * S, S, ("k",))])
+    with pytest.raises(ValueError, match="at least two"):
+        attr(series[:1], [])
+    r = attr(series, [(S // 2, S, ("k",))], root_samples=[])
+    assert r["run"]["flags"] == [GA.KERNELS_OUTSIDE_WINDOW] and r["run"]["kernel_ns_outside"] == S // 2 and r["run"]["unattributed_static_j"] == 10.0
+    assert attr(series, [], root_samples=[])["run"]["unattributed_dyn_j"] == 0.0
+
+
+def _trace_doc():
+    def x(cat, name, ts, dur, tid=1, **args):
+        return {"ph": "X", "cat": cat, "name": name, "ts": ts, "dur": dur, "tid": tid, "args": args}
+    def py(i, p, n, ts, dur):
+        return x("python_function", n, ts, dur, **{"Python id": i, "Python parent id": p})
+    return {"traceEvents": [
+        x("user_annotation", gm.config()["clock_marker"], 1000.0, 10.0),
+        py(1, None, "a.py(3): outer", 1500, 1500), py(2, 1, "a.py(9): inner", 1800, 700), py(3, 1, "<built-in method mm>", 2600, 100),
+        x("cuda_runtime", "cudaLaunchKernel", 2000, 4, correlation=11), x("cuda_runtime", "cudaLaunchKernel", 2800, 4, correlation=12),
+        x("cpu_op", "aten::mm", 1990, 20, **{"External id": 5}),
+        x("kernel", "k1", 5000, 30, tid=7, correlation=11, **{"External id": 5}), x("kernel", "k2", 6000, 10, tid=7, correlation=12),
+        x("kernel", "k3", 7000, 10, tid=7, **{"External id": 5}), x("kernel", "k4", 8000, 10, tid=7)],
+        "codegreen_clock_sync": {"marker": gm.config()["clock_marker"], "mono_start_ns": 5 * S, "mono_end_ns": 5 * S + 40_000}}
+
+
+def test_torch_trace_maps_kernels_to_the_launching_host_frame_and_aligns_the_clock():
+    doc, fw = _trace_doc(), gm.TorchTrace()
+    off, unc = fw.offset_ns(doc)
+    assert (off, unc) == (5 * S + 15_000 - 1_000_000, 15_000)
+    k = fw.kernels(doc, off)
+    assert k[0].stack == (("outer", "a.py", 3), ("inner", "a.py", 9)) and k[0].start_ns == 5000 * 1000 + off
+    assert k[1].stack == (("outer", "a.py", 3),) and k[2].stack == (("outer", "a.py", 3), ("inner", "a.py", 9)) and k[3].stack == ()
+    bad = {**doc, "codegreen_clock_sync": {**doc["codegreen_clock_sync"], "mono_end_ns": 5 * S + 5_000}}
+    with pytest.raises(ValueError, match="longer than its monotonic bracket"):
+        fw.offset_ns(bad)
+    with pytest.raises(ValueError, match="no codegreen_clock_sync"):
+        fw.offset_ns({"traceEvents": []})
+
+
+def test_gpu_domain_attribution_filters_frames_and_registers_the_gpu_kernels_source(monkeypatch):
+    doc = _trace_doc()
+    off = gm.TorchTrace().offset_ns(doc)[0]
+    def t(us):
+        return int(us * 1000) + off
+    series = [(t(4000), 0.0), (t(5000), 1.0), (t(9000), 9.0)]
+    def keep(f):
+        return f[0] if f[1] == "a.py" else None
+    r = GA.gpu_domain_attribution(series, doc, 1.0, frame_key=keep)
+    assert r["clock"] == {"framework": "torch", "offset_ns": off, "uncertainty_ns": 15_000} and r["run"]["kernels"] == 4
+    assert r["methods"]["inner"]["kernels"] == 2 and r["methods"]["outer"]["kernels"] == 1 and r["run"]["unattributed_dyn_j"] > 0
+    assert jsonschema.Draft202012Validator(schemas.load("gpu_attribution")).is_valid(json.loads(json.dumps(r)))
+    from codegreen.analysis.attribution import ATTRIBUTION_SOURCES
+    src = ATTRIBUTION_SOURCES.get("gpu_kernels")
+    assert src.attribute is GA.gpu_domain_attribution
+    monkeypatch.setattr(gm.NvmlSeries, "probe", lambda self: Availability("nvml", False, "no driver"))
+    assert not src.probe().available and "no driver" in src.probe().reason
+
+
+@pytest.mark.needs_energy
+def test_real_gpu_kernel_shares_follow_the_validation_program_work_ratio(tmp_path, monkeypatch):
+    import importlib.util
+    import os
+    import threading
+    import time
+    torch = pytest.importorskip("torch")
+    pynvml = pytest.importorskip("pynvml")
+    if not torch.cuda.is_available() or os.getloadavg()[0] >= 2:
+        pytest.skip("needs a CUDA GPU and a host load below 2")
+    pynvml.nvmlInit()
+    h = pynvml.nvmlDeviceGetHandleByIndex(0)
+    rows, stop = [], threading.Event()
+
+    def poll():
+        while not stop.is_set():
+            rows.append((time.monotonic_ns(), pynvml.nvmlDeviceGetTotalEnergyConsumption(h) / 1000.0))
+            stop.wait(gm.config()["series_interval_ms"] / 1000)
+    path = Path(__file__).parents[1] / "codegreen/validation/programs/gpu/gpu_kernels.py"
+    spec = importlib.util.spec_from_file_location("gpu_kernels", path)
+    prog = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prog)
+    cfg, trace = prog.CFG, tmp_path / "trace.json"
+    monkeypatch.setenv("CODEGREEN_GPU_TRACE", str(trace))
+    torch.zeros(1, device="cuda")
+    th = threading.Thread(target=poll)
+    th.start()
+    time.sleep(2.0)
+    idle_w = (rows[-1][1] - rows[0][1]) / ((rows[-1][0] - rows[0][0]) / S)
+    prog.main()
+    stop.set()
+    th.join()
+    def keep(f):
+        return f[0] if Path(f[1]).name == path.name and f[0] in cfg["truth"] else None
+    r = GA.gpu_domain_attribution(rows, json.loads(trace.read_text()), idle_w, frame_key=keep)
+    m, run = r["methods"], r["run"]
+    assert run["flags"] == [GA.STATIC_RUN_LEVEL_ONLY] and run["kernels"] > 0 and run["kernel_ns_outside"] == 0
+    for group in cfg["groups"]:
+        total, work = sum(m[f]["dyn_self_j"] for f in group), sum(cfg["truth"][f] for f in group)
+        for f in group:
+            assert abs(m[f]["dyn_self_j"] / total - cfg["truth"][f] / work) <= prog.load_config()["validate"]["max_abs_err"], (f, m)
+    assert all(f not in m or m[f]["dyn_self_j"] == 0 for f, w in cfg["truth"].items() if w == 0)

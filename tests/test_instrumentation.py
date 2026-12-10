@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -206,7 +207,10 @@ def _write_sample(lang: str, code: str, ext: str) -> Path:
 
 
 def _run_codegreen(cmd: list, timeout: int = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    """Runs `codegreen <args>` of this checkout (not the one on PATH, which may be another install)."""
+    root = Path(__file__).resolve().parent.parent
+    return subprocess.run([sys.executable, "-m", "codegreen.cli.cli", *cmd[1:]], capture_output=True, text=True, timeout=timeout,
+                          env={**os.environ, "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", "")})
 
 
 class TestInstrumentationPoints:
@@ -495,23 +499,23 @@ def test_unlocated_overloads_stay_one_flagged_record(caplog):
     assert {n: (p.metadata["decl_line"], p.metadata.get("merged_declarations"), "signature" in p.metadata)
             for n, p in enters.items() if n.startswith("Util.highbits")} == {"Util.highbits": (None, 2, False)}
     assert "2 functions share the record Util.highbits" in caplog.text
-    from codegreen.cli.cli import _function_meta
+    from codegreen.cli.project import _function_meta
     assert _function_meta([result.instrumentation_points])["Util.highbits"] == {"line": None, "merged_declarations": 2}
 
 
 def test_bare_name_records_are_flagged_and_emitted_unchanged():
-    code = "int f(int x) {\n    return x;\n}\n\nint f(long x) {\n    return 1;\n}\n"
-    engine, result, _ = _enter_points(code, "cpp")
+    code = "function f(x) {\n    return x;\n}\n\nfunction f(y) {\n    return 1;\n}\n"
+    engine, result, _ = _enter_points(code, "javascript")
     enters = [p for p in result.instrumentation_points if p.type == "function_enter"]
     assert [(p.metadata["record_name"], p.metadata["merged_declarations"]) for p in enters] == [("f", 2), ("f", 2)]
     assert all("signature" not in p.metadata for p in enters)
-    out = engine.instrument_code(code, result.instrumentation_points, "cpp",
+    out = engine.instrument_code(code, result.instrumentation_points, "javascript",
                                  pre_normalised_source=result.metadata["normalised_source"])
-    assert out.count('"f");') == 2 and "@" not in out
+    assert out.count("'f', 'enter'") == 2 and "@" not in out
 
 
 def test_function_meta_keeps_plain_names_and_marks_ambiguous_ones():
-    from codegreen.cli.cli import _function_meta
+    from codegreen.cli.project import _function_meta
     _, _, enters = _enter_points(JAVA_OVERLOADS, "java")
     points = [p for p in enters.values()]
     meta = _function_meta([points])
@@ -522,12 +526,21 @@ def test_function_meta_keeps_plain_names_and_marks_ambiguous_ones():
     assert _function_meta([points, list(other.values())])["Util.solo"] == {"line": None}
 
 
+def _cp_sum(name, calls, incl_uj, excl_uj, wall_ns):
+    """A CG_CP_SUM v2 record (the probe runtimes' aggregate) with the raw energy deltas the project readback folds."""
+    return {"schema_version": "2", "pid": 1, "os_tid": 1, "thread_name": "main", "name": name, "file": "", "line": None, "calls": calls,
+            "child_calls": 0, "incl_wall_ns": wall_ns, "excl_wall_ns": wall_ns, "incl_cpu_ns": wall_ns, "excl_cpu_ns": wall_ns,
+            "excl_we_j": None, "excl_wt_ns": None, "incl_we_j": None, "incl_wt_ns": None, "incl_uj_raw": incl_uj, "excl_uj_raw": excl_uj,
+            "gap_spanned_calls": 0, "cpu_unresolved_calls": 0}
+
+
 def test_overload_records_are_separate_and_totals_unchanged(tmp_path):
     """Replay is keyed by emitted name, so '@line' names give one record each and the sums match the merged ones."""
-    from codegreen.cli.cli import _stderr_checkpoint_events, _replay_checkpoint_events
+    from codegreen.cli.project import _stderr_checkpoint_events
+    from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _replay_checkpoint_events
     f = tmp_path / "cp.txt"
-    f.write_text("CG_CP_SUM|1|Util.highbits@2|3|30|20|300\nCG_CP_SUM|1|Util.highbits@6|1|10|10|100\n"
-                 "CG_CP_SUM|1|Util.solo|2|8|8|80\n")
+    f.write_text("".join(f"CG_CP_SUM|{json.dumps(_cp_sum(*r))}\n" for r in (("Util.highbits@2", 3, 30, 20, 300),
+                                                                          ("Util.highbits@6", 1, 10, 10, 100), ("Util.solo", 2, 8, 8, 80))))
     func = {}
     _replay_checkpoint_events(_stderr_checkpoint_events(str(f), func), func)
     assert func["Util.highbits@2"]["calls"] == 3 and func["Util.highbits@6"]["calls"] == 1
@@ -1012,13 +1025,444 @@ def test_cpp_frames_cover_every_construct(tmp_path):
         tmp_path, "cpp", {"prog.cpp": CPP_PROGRAM, "stub.cpp": CPP_STUB}, "prog.cpp",
         [["g++", "-std=c++17", "-Wall", "-I", str(rt), "-o", "prog", "prog.cpp", "stub.cpp"]],
         ["./prog"],
-        ["make", "str", "thrower", "caught", "twice", "lam", "bare", "main"], expect_skipped={"cx"})
+        ["make", "str", "thrower", "caught", "twice", "lam", "bare", "main"], expect_skipped={"cx", "f"})
 
 
 def test_cpp_coroutines_are_refused():
     code = "#include <coroutine>\nstruct T {};\nT co() {\n    co_return;\n}\nint ok() {\n    return 1;\n}\n"
     out, skipped = _instrument("cpp", code)
     assert skipped == {"co"} and "Frame cg_frame" in out and out.count("Frame cg_frame") == 1
+
+
+C_PTR_PROGRAM = """\
+#include <stdio.h>
+static int side(const char *tag, int v) { printf("eval %s\\n", tag); return v; }
+static int gv = 5;
+static int twice(int x) { return x * 2; }
+static int inc(int x) { return x + 1; }
+int *gp(void) {
+    return side("gp", 1) ? &gv : 0;
+}
+int (*pick(int a))(int) {
+    return side("pick", a) ? twice : inc;
+}
+int (*arr(void))[3] {
+    static int a[3] = {1, 2, 3};
+    side("arr", 0);
+    return &a;
+}
+void (*noop(void))(void) {
+    return 0;
+}
+char *dup(char *s, int n) {
+    static char buf[8];
+    if (n) return buf;
+    return s;
+}
+int main(void) {
+    int (*f)(int) = pick(1);
+    char q[] = "q";
+    printf("%d %d %d %p %s\\n", *gp(), f(4), (*arr())[2], (void *)noop(), dup(q, 0));
+    return 0;
+}
+"""
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_c_pointer_array_and_function_pointer_returning_functions_are_framed(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    _check_program(
+        tmp_path, "c", {"prog.c": C_PTR_PROGRAM, "stub.c": C_STUB}, "prog.c",
+        [["gcc", "-std=c11", "-Wall", "-Werror=return-type", "-I", str(rt), "-o", "prog", "prog.c", "stub.c"]],
+        ["./prog"], ["gp", "pick", "arr", "noop", "dup", "twice", "main"])
+
+
+CPP_QUALIFIED_PROGRAM = """\
+#include <cstdio>
+template <typename T> T side(const char* tag, T v) { std::printf("eval %s\\n", tag); return v; }
+namespace app {
+namespace inner {
+struct Acc {
+    int n = 0;
+    int *slot() { return &n; }
+    int &ref(int &r) { return r; }
+    int get(int x) { return x + n; }
+    int get(long x) { return (int)x - n; }
+    void bump();
+};
+}
+void inner::Acc::bump() { n = side("app::inner::Acc::bump", n + 1); }
+int (*fp(int a))(int) { return nullptr; }
+}
+int *gp(int *p) { return side("gp", p); }
+int main() {
+    app::inner::Acc a;
+    int k = 3;
+    *a.slot() = 2;
+    a.ref(k);
+    a.bump();
+    std::printf("%d %d %d\\n", a.get(1), a.get(1L), *gp(&k));
+    return app::fp(1) == nullptr ? 0 : 1;
+}
+"""
+
+
+@pytest.mark.skipif(not shutil.which("g++"), reason="g++ missing")
+def test_cpp_qualified_names_overloads_and_pointer_returns_run_with_balanced_frames(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "cpp"
+    _check_program(
+        tmp_path, "cpp", {"prog.cpp": CPP_QUALIFIED_PROGRAM, "stub.cpp": CPP_STUB}, "prog.cpp",
+        [["g++", "-std=c++17", "-Wall", "-I", str(rt), "-o", "prog", "prog.cpp", "stub.cpp"]],
+        ["./prog"], ["app::inner::Acc::slot", "app::inner::Acc::ref", "app::inner::Acc::get", "app::inner::Acc::bump",
+                     "app::fp", "gp", "main"])
+
+
+CPP_QUALIFIED = """\
+namespace app {
+namespace inner {
+class Foo {
+public:
+    int get(int x) { return x; }
+    int get(long x) { return 1; }
+    int *ptr(int *p, const char *s, int a[], ...) { return p; }
+    void run();
+};
+}
+void inner::Foo::run() {
+    int y = 0;
+}
+}
+namespace {
+int hidden() { return 1; }
+}
+namespace a::b {
+int deep() { return 2; }
+}
+int top() { return 3; }
+"""
+
+
+def test_cpp_records_are_qualified_by_namespace_and_class_and_overloads_are_distinct():
+    engine, result, enters = _enter_points(CPP_QUALIFIED, "cpp")
+    assert {n: (p.metadata["decl_line"], p.metadata["signature"]) for n, p in enters.items()} == {
+        "app::inner::Foo::get@5": (5, "(int)"), "app::inner::Foo::get@6": (6, "(long)"),
+        "app::inner::Foo::ptr": (7, "(int*, const char*, int[], ...)"), "app::inner::Foo::run": (11, "()"),
+        "hidden": (16, "()"), "a::b::deep": (19, "()"), "top": (21, "()")}
+    assert not any("merged_declarations" in p.metadata for p in enters.values())
+    out = engine.instrument_code(CPP_QUALIFIED, result.instrumentation_points, "cpp",
+                                 pre_normalised_source=result.metadata["normalised_source"])
+    assert '"app::inner::Foo::get@5");' in out and '"app::inner::Foo::run");' in out and out.count("cg_frame(") == 7
+
+
+def test_c_records_use_the_record_name_field_and_split_same_named_definitions():
+    code = "#ifdef A\nint f(int x) {\n    return x;\n}\n#else\nint f(long x) {\n    return 1;\n}\n#endif\n"
+    engine, result, enters = _enter_points(code, "c")
+    assert {n: p.metadata["signature"] for n, p in enters.items()} == {"f@2": "(int)", "f@6": "(long)"}
+    out = engine.instrument_code(code, result.instrumentation_points, "c",
+                                 pre_normalised_source=result.metadata["normalised_source"])
+    assert out.count('"f@2", "') == 2 and out.count('"f@6", "') == 2 and '"f", "' not in out
+
+
+def test_c_family_typed_parameter_signatures():
+    _, _, c = _enter_points("int h(int (*cb)(int x, long), unsigned long u, struct S *s, int a[3], char **v) {\n    return 0;\n}\n"
+                            "int g(void) {\n    return 0;\n}\n", "c")
+    assert c["h"].metadata["signature"] == "(int(*)(int,long), unsigned long, struct S*, int[3], char**)"
+    assert c["g"].metadata["signature"] == "(void)"
+    _, _, cpp = _enter_points("template <class... A> int v(int a = 3, const char *s = \"x\", A&&... rest) {\n    return a;\n}\n"
+                              "int w(const std::vector<int>& v, int&& r) {\n    return 0;\n}\n", "cpp")
+    assert cpp["v"].metadata["signature"] == "(int, const char*, A&&...)"
+    assert cpp["w"].metadata["signature"] == "(const std::vector<int>&, int&&)"
+
+
+def test_cpp_destructors_operators_and_specialisations_are_refused_with_a_reason():
+    code = ("struct S {\n    ~S() {\n        int a = 0;\n    }\n    int operator+(int o) {\n        return o;\n    }\n"
+            "    S() {\n        int b = 0;\n    }\n};\n"
+            "template <class T> int f(T x) {\n    return 1;\n}\ntemplate <> int f<int>(int x) {\n    return 2;\n}\n")
+    _, result, enters = _enter_points(code, "cpp")
+    assert set(enters) == {"S::S", "f"}
+    skipped = {s["function"]: s["reason"] for s in result.metadata["skipped_functions"]}
+    assert set(skipped) == {"~S", "operator+", "f<int>"} and all(skipped.values())
+    assert "function_def" not in {p.name for p in result.instrumentation_points}
+
+
+EXOTIC_CPP = """\
+#include <cstddef>
+template <class T> T *tp(T *p) { return p; }
+int (&aref())[3] { static int a[3]; return a; }
+const char *const *pp() { return 0; }
+int (*(*kk(int))(int))(char) { return nullptr; }
+int &&rv(int &&x) { return static_cast<int &&>(x); }
+struct W { int *m() const { return nullptr; } static int (*sf(int))(int) { return nullptr; } };
+int *ns_free();
+int *W2() { return nullptr; }
+"""
+
+EXOTIC_C = """\
+int *a(void) { return 0; }
+const char *const *b(void) { return 0; }
+int (*c(int x))(int) { return 0; }
+int (*(*d(int n))(int))(char) { return 0; }
+void (*e(void))(int x, int y) { return 0; }
+int (*f(void))[3] { static int z[3]; return &z; }
+struct S;
+static unsigned long *g(struct S *s);
+"""
+
+
+@pytest.mark.skipif(not shutil.which("g++"), reason="g++ missing")
+def test_cpp_exotic_declarators_instrument_and_compile(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "cpp"
+    out, skipped = _instrument("cpp", EXOTIC_CPP)
+    assert not skipped and out.count("cg_frame(") == 8
+    assert set(_enter_points(EXOTIC_CPP, "cpp")[2]) == {"tp", "aref", "pp", "kk", "rv", "W::m", "W::sf", "W2"}
+    (tmp_path / "x.cpp").write_text(out)
+    _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(rt), "x.cpp"], tmp_path)
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_c_exotic_declarators_instrument_and_compile(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    out, skipped = _instrument("c", EXOTIC_C)
+    assert not skipped and out.count("codegreen_checkpoint(") == 12
+    assert set(_enter_points(EXOTIC_C, "c")[2]) == {"a", "b", "c", "d", "e", "f"}
+    (tmp_path / "x.c").write_text(out)
+    _run(["gcc", "-std=c11", "-fsyntax-only", "-Werror=return-type", "-I", str(rt), "x.c"], tmp_path)
+
+
+def test_python_generators_and_coroutines_are_refused_with_the_sampled_basis_reason():
+    code = "def gen():\n    yield 1\n\nasync def co():\n    return 1\n\ndef ok():\n    return 1\n"
+    _, result, enters = _enter_points(code, "python")
+    assert set(enters) == {"ok"}
+    reason = "energy via sampled basis; probe counts unsupported for generators/coroutines"
+    assert {s["function"]: s["reason"].partition(": ")[2] for s in result.metadata["skipped_functions"]} == {"gen": reason, "co": reason}
+
+
+def test_query_source_is_logged_once_per_language_and_is_config_custom_queries(caplog):
+    from codegreen.instrumentation.language_engine import LanguageEngine
+    with caplog.at_level("INFO", logger="codegreen.instrumentation.language_engine"):
+        engine = LanguageEngine()
+    lines = [r.getMessage() for r in caplog.records if "instrumentation queries:" in r.getMessage()]
+    assert sorted(line.split()[1] for line in lines) == sorted(engine.get_supported_languages())
+    assert all("config custom_queries (" in line for line in lines)
+
+
+def _failing_engine(monkeypatch):
+    from codegreen.instrumentation import language_engine as le
+    real = le.LanguageEngine.analyze_code
+
+    def analyze(self, code, language=None, filename=None):
+        if filename.endswith("bad.py"):
+            raise RuntimeError("parser exploded")
+        if filename.endswith("fail.py"):
+            return le.AnalysisResult(language="python", success=False, instrumentation_points=[], optimization_suggestions=[],
+                                     metadata={}, error="File exceeds maximum size limit")
+        return real(self, code, language, filename)
+
+    monkeypatch.setattr(le.LanguageEngine, "analyze_code", analyze)
+
+
+def test_project_reports_files_whose_analysis_failed(tmp_path, monkeypatch, fake_sampled):
+    from typer.testing import CliRunner
+    import codegreen.cli.cli as cli
+    from codegreen.cli import backends
+    for name in ("bad.py", "fail.py"):
+        (tmp_path / name).write_text("def f():\n    return 1\n")
+    (tmp_path / "w.py").write_text("def main():\n    return 1\n\n\nmain()\n")
+    _failing_engine(monkeypatch)
+    fake_sampled([[("w.py", "main", 1)]])
+    monkeypatch.setattr(backends._NEMBBackend, "is_available", lambda self: True)
+    r = CliRunner().invoke(cli.app, ["project", "python", str(tmp_path), "--run-cmd", "true", "--json"])
+    skipped = {Path(f["file"]).name: f["reason"] for f in json.loads(r.stdout[r.stdout.index("{"):])["skipped_files"]}
+    assert skipped == {"bad.py": "RuntimeError: parser exploded", "fail.py": "File exceeds maximum size limit"}
+    r = CliRunner().invoke(cli.app, ["project", "python", str(tmp_path), "--run-cmd", "true"])
+    assert "Analysis failed for 2 files" in r.output
+
+
+C_MACRO_PROGRAM = """\
+#include <stdio.h>
+#define INLINE inline
+#define API
+#define DEFN(x) static int x##_d = 1;
+struct P { int a; };
+static INLINE double h(void) { return 1.5; }
+API const char *f2(void) { return "x"; }
+__attribute__((noinline)) struct P *f3(struct P *p) { return p; }
+static INLINE int *f1(int *p) { return p; }
+DEFN(q)
+const struct P *cp(void) { static struct P s = {4}; return &s; }
+int knr(a, b) int a; int b; { return a + b; }
+int main(void) {
+    int i = 2;
+    struct P w = {7};
+    printf("%g %s %d %d %d %d\\n", h(), f2(), *f1(&i), cp()->a, knr(1, 2), f3(&w)->a);
+    return 0;
+}
+"""
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_c_functions_behind_macro_specifiers_are_refused_not_rewritten(tmp_path):
+    """tree-sitter reads `static INLINE double h()` as type INLINE plus an ERROR node; declaring the returned value
+    from that type converted 1.5 to 1 (and the pointer variants did not compile). Such a function is refused."""
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    _check_program(
+        tmp_path, "c", {"prog.c": C_MACRO_PROGRAM, "stub.c": C_STUB}, "prog.c",
+        [["gcc", "-std=c11", "-Wall", "-I", str(rt), "-o", "prog", "prog.c", "stub.c"]], ["./prog"],
+        ["knr", "f3", "main"], expect_skipped={"h", "f2", "f1", "cp"})
+    _, _, enters = _enter_points(C_MACRO_PROGRAM, "c")
+    assert set(enters) == {"knr", "f3", "main"} and "signature" not in enters["knr"].metadata
+
+
+def test_c_parameters_that_are_not_declarations_give_no_signature():
+    _, _, enters = _enter_points("#define UNUSED __attribute__((unused))\nstatic int f5(int UNUSED x) {\n    return 1;\n}\n", "c")
+    assert "signature" not in enters["f5"].metadata
+
+
+def _gcc(tmp_path, *args):
+    r = subprocess.run(["gcc", *args], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_c_checkpoint_formatting_buffer_is_not_in_the_instrumented_functions_frame(tmp_path):
+    """The name buffer used to live in every instrumented frame (1 KB at depth 20000 overflows an 8 MB stack where
+    the plain program, and the 256-byte original, did not). Formatting is one out-of-line helper."""
+    import resource
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    plain = "int depth(int n) {\n    if (n == 0) return 0;\n    return 1 + depth(n - 1);\n}\nint main(void) {\n    return depth(20000) == 20000 ? 0 : 1;\n}\n"
+    (tmp_path / "plain.c").write_text(plain)
+    (tmp_path / "inst.c").write_text(_instrument("c", plain)[0])
+    (tmp_path / "stub.c").write_text("void nemb_mark_checkpoint(const char *n) { (void)n; }\n")
+    frame = {}
+    for name in ("plain", "inst"):
+        _gcc(tmp_path, "-O0", "-fstack-usage", "-I", str(rt), "-c", f"{name}.c", "-o", f"{name}.o")
+        frame[name] = next(int(ln.split("\t")[1]) for ln in (tmp_path / f"{name}.su").read_text().splitlines() if ":depth\t" in ln)
+    assert frame["inst"] <= frame["plain"] + 32, frame
+    _gcc(tmp_path, "inst.o", "stub.c", "-o", "inst")
+    r = subprocess.run(["./inst"], cwd=tmp_path, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (4 << 20, 4 << 20)))
+    assert r.returncode == 0
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_c_checkpoint_names_are_never_truncated(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    name = "f" * 1500
+    out, skipped = _instrument("c", f"int {name}(void) {{\n    return 0;\n}}\nint main(void) {{\n    return {name}();\n}}\n")
+    assert not skipped
+    (tmp_path / "p.c").write_text(out)
+    (tmp_path / "stub.c").write_text('#include <stdio.h>\nvoid nemb_mark_checkpoint(const char *n) { puts(n); }\n')
+    _gcc(tmp_path, "-I", str(rt), "p.c", "stub.c", "-o", "p")
+    lines = subprocess.run(["./p"], cwd=tmp_path, capture_output=True, text=True).stdout.splitlines()
+    assert [ln.split(":")[0] for ln in lines if name in ln] == ["enter", "exit"] and all(len(ln) > 1500 for ln in lines if name in ln)
+
+
+CPP_TEMPLATE = """\
+namespace ns {
+template <typename T> struct Box {
+    T get() const { return T(); }
+    T twice() const;
+};
+template <typename T> T Box<T>::twice() const { return T(); }
+template <> struct Box<int> {
+    int sp() { return 1; }
+};
+}
+class D {
+    friend int peek(D &d) { return 1; }
+    int m() { return 2; }
+};
+void guarded() try {
+    int a = 1;
+} catch (...) {
+}
+int user() {
+    auto lam = [](int x) { return x; };
+    return lam(1);
+}
+"""
+
+
+def test_cpp_template_scopes_friends_try_blocks_and_lambdas():
+    _, result, enters = _enter_points(CPP_TEMPLATE, "cpp")
+    assert set(enters) == {"ns::Box::get", "ns::Box::twice", "ns::Box::sp", "peek", "D::m", "user"}
+    skipped = {s["function"]: s["reason"].split(":")[0] for s in result.metadata["skipped_functions"]}
+    assert skipped == {"guarded": "function-try-block", "lam": "lambda"}
+
+
+def _two_file_project(tmp_path, lang, ext, files):
+    """Analyse each file as `codegreen project` does, apply its project-wide naming, return {file: (points, source)}."""
+    from codegreen.cli.project import _disambiguate_records
+    from codegreen.instrumentation.language_engine import LanguageEngine
+    engine, results = LanguageEngine(), {}
+    for name, code in files.items():
+        (tmp_path / name).write_text(code)
+        r = engine.analyze_code(code, lang, filename=str(tmp_path / name))
+        assert r.success, r.error
+        results[tmp_path / name] = {"code": code, "points": r.instrumentation_points, "result": r}
+    field = engine._config_manager.get_instrumentation_config(lang).get("record_name_field")
+    _disambiguate_records(results, tmp_path, field)
+    return engine, results
+
+
+HELPER_A = "static int helper(int x) {\n    return x + 1;\n}\nint fa(int x) {\n    return helper(x);\n}\n"
+HELPER_B = "static int helper(int x) {\n    return x + 2;\n}\nint fb(int x) {\n    return helper(x);\n}\n"
+
+
+def test_same_named_static_helpers_of_two_files_get_distinct_records_and_ids(tmp_path):
+    _, results = _two_file_project(tmp_path, "c", ".c", {"a.c": HELPER_A, "b.c": HELPER_B})
+    enters = [p for d in results.values() for p in d["points"] if p.type == "function_enter"]
+    assert sorted(p.metadata["record_name"] for p in enters) == ["fa", "fb", "helper@a.c", "helper@b.c"]
+    ids = [p.id for d in results.values() for p in d["points"]]
+    assert len(ids) == len(set(ids))
+    for d in results.values():
+        assert {p.metadata["qualified_name"] for p in d["points"] if p.type != "function_enter"} <= {"helper@a.c", "helper@b.c", "fa", "fb"}
+
+
+def test_name_repeats_across_and_within_files_combine_path_and_line(tmp_path):
+    ifdef = "#ifdef A\nint f(int x) {\n    return x;\n}\n#else\nint f(long x) {\n    return 1;\n}\n#endif\n"
+    _, results = _two_file_project(tmp_path, "c", ".c", {"a.c": ifdef, "b.c": "int f(int x) {\n    return x;\n}\n"})
+    names = sorted(p.metadata["record_name"] for d in results.values() for p in d["points"] if p.type == "function_enter")
+    assert names == ["f@a.c@2", "f@a.c@6", "f@b.c"]
+
+
+@pytest.mark.skipif(not shutil.which("g++"), reason="g++ missing")
+def test_anonymous_namespace_helpers_of_two_files_run_as_separate_frames(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "cpp"
+    src = "namespace {\nint helper(int x) {\n    return x + %d;\n}\n}\nint %s(int x) {\n    return helper(x);\n}\n"
+    files = {"x.cpp": src % (1, "fx"), "y.cpp": src % (2, "fy"),
+             "main.cpp": "int fx(int);\nint fy(int);\nint main() {\n    return fx(1) + fy(1) - 5;\n}\n"}
+    engine, results = _two_file_project(tmp_path, "cpp", ".cpp", files)
+    for f, d in results.items():
+        f.write_text(engine.instrument_code(d["result"].metadata["normalised_source"], d["points"], "cpp",
+                                            pre_normalised_source=d["result"].metadata["normalised_source"]))
+    (tmp_path / "stub.cpp").write_text(CPP_STUB)
+    _run(["g++", "-std=c++17", "-I", str(rt), "-o", "prog", "x.cpp", "y.cpp", "main.cpp", "stub.cpp"], tmp_path)
+    frames = _run(["./prog"], tmp_path)
+    assert [f for f in frames if "helper" in f] == ["enter helper@x.cpp", "exit helper@x.cpp", "enter helper@y.cpp", "exit helper@y.cpp"]
+
+
+def test_indentation_source_is_explicit_and_independent_of_the_working_directory(tmp_path, monkeypatch, caplog):
+    from codegreen.instrumentation import ast_processor
+    queries = tmp_path / "third_party" / "nvim-treesitter" / "queries" / "c"
+    queries.mkdir(parents=True)
+    (queries / "indents.scm").write_text("(compound_statement) @indent.begin\n")
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level("INFO", logger="codegreen.instrumentation.ast_processor"):
+        engine = ast_processor.TreeSitterIndentationEngine()
+        assert engine.nvim_treesitter_path is None
+        assert engine.load_indentation_queries("c") is None and engine.load_indentation_queries("c") is None
+    assert sum("c indentation source: line-based" in r.getMessage() for r in caplog.records) == 1
+    explicit = ast_processor.TreeSitterIndentationEngine(str(tmp_path / "third_party" / "nvim-treesitter"))
+    assert explicit.load_indentation_queries("c") is not None
+    with pytest.raises(FileNotFoundError):
+        explicit.load_indentation_queries("java")
+
+
+def test_plot_splits_checkpoint_ids_on_the_trailing_id_only():
+    from codegreen.analyzer.plot import parse_checkpoints
+    pts = parse_checkpoints([{"checkpoint_id": "enter:ns::A::f:function_enter_f_3_1", "timestamp": 1},
+                             {"checkpoint_id": "exit:main:1", "timestamp": 2}])
+    assert [(p["type"], p["func"]) for p in pts] == [("enter", "ns::A::f"), ("exit", "main")]
 
 
 JS_RUNTIME = "export const CodeGreen = { checkpoint(id, name, type) { console.log(type + ' ' + name); } };\n"
@@ -1256,7 +1700,7 @@ def _fake_rapl(root, packages, subs=()):
 
 def _java_rapl_env():
     """The poller settings `codegreen project` exports from java.json project_config.runtime_injection.env."""
-    from codegreen.cli.cli import _runtime_env
+    from codegreen.cli.launcher import _runtime_env
     cfg = json.loads((Path(__file__).parent.parent / "codegreen/instrumentation/configs/java.json").read_text())
     return _runtime_env(cfg["project_config"])
 
@@ -1295,9 +1739,9 @@ def test_java_runtime_sums_packages_and_handles_counter_wrap(java_rapl_prog, tmp
     m = json.loads(meta[0].split("|", 1)[1])
     assert m["marker_reads"] == "last_poll" and m["failed_reads"] == 0 and m["readings"] >= 1
     assert [p["name"] for p in m["providers"]] == ["intel_rapl"] and m["providers"][0]["energy_source"] == "counter"
-    row = sums[0].split("|")
-    assert row[:3] == ["CG_CP_SUM", row[1], "m"] and row[3] == "1"
-    assert int(row[4]) == (100 + 1000 - 900) + (400 - 100)
+    row = json.loads(sums[0].split("|", 1)[1])
+    assert row["name"] == "m" and row["calls"] == 1
+    assert row["incl_uj_raw"] == (100 + 1000 - 900) + (400 - 100)
 
 
 def test_java_runtime_sums_the_domains_nemb_sums(java_rapl_prog, tmp_path):
@@ -1314,12 +1758,13 @@ def test_java_runtime_sums_the_domains_nemb_sums(java_rapl_prog, tmp_path):
         r, out = _run_java_rapl(java_rapl_prog, root, *(x for d, v in deltas.items()
                                                          for x in (str(root / d / "energy_uj"), f"{v:012d}\n")))
         assert r.returncode == 0, r.stderr
-        assert int(next(ln for ln in out.splitlines() if ln.startswith("CG_CP_SUM|")).split("|")[4]) == want
+        assert json.loads(next(ln for ln in out.splitlines() if ln.startswith("CG_CP_SUM|")).split("|", 1)[1])["incl_uj_raw"] == want
 
 
 def test_java_poller_zone_rule_comes_from_the_nemb_config():
     """java.json held its own copy of the zone rule NEMB hard-coded; both now read measurement.nemb.providers.intel_rapl."""
-    from codegreen.cli.cli import _runtime_env, _load_language_config
+    from codegreen.cli.launcher import _runtime_env
+    from codegreen.cli.common import _load_language_config
     from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import load_config
     rapl = load_config()["measurement"]["nemb"]["providers"]["intel_rapl"]
     env = _runtime_env(_load_language_config("java")["project_config"])
@@ -1339,3 +1784,391 @@ def test_java_poller_provider_facts_match_nemb(java_rapl_prog):
     nemb = json.loads(p.stdout)["sampler"]["providers"]
     keys = ("name", "hardware_type", "energy_source", "boundary_source", "counter_group")
     assert [{k: q[k] for k in keys} for q in java["providers"]] == [{k: q[k] for k in keys} for q in nemb]
+
+
+@pytest.mark.parametrize("lang,code", [
+    ("java", "class L {\n    int {n}() {\n        return 1;\n    }\n}\n"),
+    ("python", "def {n}():\n    return 1\n"),
+    ("c", "int {n}(void) {\n    return 1;\n}\n"),
+])
+def test_long_function_names_are_framed_with_their_real_names(lang, code):
+    name = "a_very_long_but_perfectly_valid_function_name_" + "x" * 30
+    assert len(name) > 60
+    _, _, enters = _enter_points(code.replace("{n}", name), lang)
+    assert [e.metadata["record_name"].split(".")[-1] for e in enters.values()] == [name]
+
+
+def test_emitted_names_are_escaped_for_the_templates_string_literal():
+    from codegreen.instrumentation.language_engine import LanguageAgnosticInstrumentationGenerator, InstrumentationPoint
+    engine = LanguageAgnosticInstrumentationGenerator()
+    for lang, quote, expect in (("c", '"', '\\"'), ("java", '"', '\\"'), ("python", "'", "\\'")):
+        point = InstrumentationPoint(id="i", type="function_enter", subtype="function_enter", name=f"w\\in{quote}x", line=1, column=0, context="", metadata={})
+        text = engine.generate_instrumentation(point, lang, "function_enter")
+        assert f"w\\\\in{expect}x" in text, (lang, text)
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_c_file_path_with_backslash_and_quote_compiles_and_records_the_real_name(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    from codegreen.instrumentation.language_engine import LanguageEngine
+    engine = LanguageEngine()
+    code = "int helper(void) {\n    return 1;\n}\nint main(void) {\n    return helper() - 1;\n}\n"
+    result = engine.analyze_code(code, "c")
+    for p in result.instrumentation_points:
+        p.name = f'{p.name}@w\\in"q.c'
+        p.metadata["qualified_name"] = p.name
+    out = engine.instrument_code(code, result.instrumentation_points, "c", pre_normalised_source=result.metadata["normalised_source"])
+    (tmp_path / "p.c").write_text(out)
+    (tmp_path / "stub.c").write_text('#include <stdio.h>\nvoid nemb_mark_checkpoint(const char *n) { puts(n); }\n')
+    _gcc(tmp_path, "-I", str(rt), "p.c", "stub.c", "-o", "p")
+    assert any('helper@w\\in"q.c' in ln for ln in subprocess.run(["./p"], cwd=tmp_path, capture_output=True, text=True).stdout.splitlines())
+
+
+@pytest.mark.parametrize("lang,code,name", [
+    ("python", "def {n}():\n    return 1\n", "berechne_größe"),
+    ("java", "class L {\n    int {n}() {\n        return 1;\n    }\n}\n", "größeBerechnen"),
+])
+def test_unicode_identifiers_are_framed(lang, code, name):
+    _, skipped = _instrument(lang, code.replace("{n}", name))
+    _, _, enters = _enter_points(code.replace("{n}", name), lang)
+    assert not skipped and [e.metadata["record_name"].split(".")[-1] for e in enters.values()] == [name]
+
+
+@pytest.mark.skipif(not shutil.which("gcc"), reason="gcc missing")
+def test_placeholder_text_inside_a_path_is_not_filled_again(tmp_path):
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "c"
+    from codegreen.instrumentation.language_engine import LanguageEngine
+    engine = LanguageEngine()
+    code = "int helper(void) {\n    return 1;\n}\nint main(void) {\n    return helper() - 1;\n}\n"
+    result = engine.analyze_code(code, "c")
+    for p in result.instrumentation_points:
+        p.name = f"{p.name}@{{name}}{{body}}{{exit}}{{value}}.c"
+        p.metadata["qualified_name"] = p.name
+    out = engine.instrument_code(code, result.instrumentation_points, "c", pre_normalised_source=result.metadata["normalised_source"])
+    assert out.count("{name}{body}{exit}{value}.c") >= 4
+    (tmp_path / "p.c").write_text(out)
+    (tmp_path / "stub.c").write_text('#include <stdio.h>\nvoid nemb_mark_checkpoint(const char *n) { puts(n); }\n')
+    _gcc(tmp_path, "-I", str(rt), "p.c", "stub.c", "-o", "p")
+    assert any("helper@{name}{body}{exit}{value}.c" in ln for ln in subprocess.run(["./p"], cwd=tmp_path, capture_output=True, text=True).stdout.splitlines())
+
+
+JAVA_PROBE_PROG = """\
+import codegreen.runtime.CodeGreenStandaloneRuntime;
+import java.io.RandomAccessFile;
+public class Probe {
+    static volatile long sink;
+    static void spin(long ns) { long e = System.nanoTime() + ns; while (System.nanoTime() < e) sink++; }
+    static void f(int d) {
+        CodeGreenStandaloneRuntime.checkpoint("a", "Probe.f", "enter");
+        try { spin(2000000L); if (d > 0) f(d - 1); spin(1000000L); } finally { CodeGreenStandaloneRuntime.checkpoint("b", "Probe.f", "exit"); }
+    }
+    static void g() {
+        CodeGreenStandaloneRuntime.checkpoint("c", "Probe.g", "enter");
+        try { spin(3000000L); f(2); } finally { CodeGreenStandaloneRuntime.checkpoint("d", "Probe.g", "exit"); }
+    }
+    public static void main(String[] a) throws Exception {
+        final String file = a[0];
+        Thread feed = new Thread(new Runnable() { public void run() {
+            try (RandomAccessFile r = new RandomAccessFile(file, "rw")) {
+                for (long v = 0; ; v += 3000) { r.seek(0); r.write(String.format("%012d%n", v).getBytes()); Thread.sleep(1); }
+            } catch (Exception e) { }
+        } }, "feeder");
+        feed.setDaemon(true);
+        feed.start();
+        Thread.sleep(50);
+        g();
+        Thread t = new Thread(new Runnable() { public void run() { f(0); } }, "worker");
+        t.start(); t.join();
+    }
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def java_probe_run(tmp_path_factory):
+    """The Java runtime on a program with recursion and a second thread, over a fake RAPL tree a feeder thread advances
+    at 3 W; once in aggregate mode and once with -Dcodegreen.standalone.legacy=true (every event on stderr)."""
+    if not (shutil.which("javac") and shutil.which("java")):
+        pytest.skip("javac/java missing")
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "java"
+    d = tmp_path_factory.mktemp("java_probe")
+    (d / "Probe.java").write_text(JAVA_PROBE_PROG)
+    r = subprocess.run(["javac", "-cp", str(rt), "-d", str(d), str(d / "Probe.java")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    root = d / "rapl"
+    _fake_rapl(root, [("package-0", 0, 10**12)])
+    runs = {}
+    for mode in ("aggregate", "legacy"):
+        ck = d / f"{mode}.txt"
+        r = subprocess.run(["java", f"-Dcodegreen.rapl.root={root}", f"-Dcodegreen.standalone.legacy={mode == 'legacy'}", "-cp", str(d), "Probe",
+                            str(root / "intel-rapl:0" / "energy_uj")], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, **_java_rapl_env(), "CG_CP_CHECKPOINT_FILE": str(ck)})
+        assert r.returncode == 0, r.stderr
+        lines = ck.read_text().splitlines()
+        runs[mode] = {"stderr": r.stderr, "sums": [json.loads(ln.split("|", 1)[1]) for ln in lines if ln.startswith("CG_CP_SUM|")],
+                      "meta": [json.loads(ln.split("|", 1)[1]) for ln in lines if ln.startswith("CG_CP_META|")]}
+    return runs
+
+
+def test_java_probe_records_are_recursion_safe_per_thread_and_free_of_calibration_frames(java_probe_run):
+    sums = java_probe_run["aggregate"]["sums"]
+    main_f = next(r for r in sums if r["name"] == "Probe.f" and r["thread_name"] == "main")
+    g = next(r for r in sums if r["name"] == "Probe.g")
+    worker = next(r for r in sums if r["thread_name"] == "worker")
+    assert {r["name"] for r in sums} == {"Probe.f", "Probe.g"} and len(sums) == 3
+    assert main_f["calls"] == 3 and main_f["child_calls"] == 2 and g["calls"] == 1 and g["child_calls"] == 1 and worker["calls"] == 1
+    assert 9e6 <= main_f["incl_wall_ns"] <= g["incl_wall_ns"] and main_f["excl_wall_ns"] <= main_f["incl_wall_ns"]
+    assert g["incl_wall_ns"] == pytest.approx(g["excl_wall_ns"] + main_f["incl_wall_ns"], abs=5e5)
+    assert len({r["os_tid"] for r in sums}) == 2 and all(r["os_tid"] > 0 and r["pid"] > 0 for r in sums)
+    assert all(valid_cp_sum(r) for r in sums)
+    assert all(list(r["provider_uj"]) == ["intel_rapl"] and r["provider_uj"]["intel_rapl"]["incl"] == r["incl_uj_raw"]
+               and r["provider_uj"]["intel_rapl"]["excl_we_j"] == r["excl_we_j"] for r in sums)
+    assert java_probe_run["aggregate"]["meta"][0]["providers"][0]["name"] == "intel_rapl"
+    assert java_probe_run["aggregate"]["stderr"] == ""
+
+
+def valid_cp_sum(doc, name="cp_sum"):
+    import jsonschema
+    from codegreen import schemas
+    jsonschema.validate(doc, schemas.load(name))
+    return True
+
+
+def test_java_probe_meta_carries_calibration_probe_facts_and_the_sampler_block(java_probe_run):
+    (m,) = java_probe_run["aggregate"]["meta"]
+    assert valid_cp_sum(m, "cp_meta")
+    cal = m["calibration"]
+    assert cal["enabled"] and cal["blocks"] == 9 and 0 < cal["c_self_wall_ns"] < 50_000 and 0 < cal["c_child_wall_ns"] < 50_000
+    assert m["probe"]["thread_cpu"] and m["probe"]["legacy_events"] is False and m["probe"]["process_cpu_resolution_ns"] > 0
+    assert m["registry"] is None and m["concurrent_sessions"] == [] and m["gap_threshold_ns"] > 0
+
+
+def test_java_probe_aggregate_equals_the_python_replay_of_its_own_event_log(java_probe_run):
+    from conftest import replay_probe_events
+    run = java_probe_run["legacy"]
+    events = [(p[1], p[2], int(p[4]), int(p[7]), float(p[8]), float(p[9]), int(p[5]), int(p[6])) for p in (ln.split("|") for ln in run["stderr"].splitlines())
+              if p[0] == "CG_CP" and not p[2].startswith("codegreen.calibration")]
+    replay = replay_probe_events(events)
+    got = {(r["os_tid"], r["name"]): r for r in run["sums"]}
+    assert len(replay) == len(got) == 3
+    for (tid, name), want in replay.items():
+        have = got[(tid, name)]
+        for k in ("calls", "child_calls", "incl_wall_ns", "excl_wall_ns", "incl_cpu_ns", "excl_cpu_ns", "incl_uj_raw", "excl_uj_raw", "cpu_unresolved_calls"):
+            assert have[k] == want[k], (name, k)
+        for k in ("excl_we_j", "excl_wt_ns", "incl_we_j", "incl_wt_ns"):
+            assert have[k] == pytest.approx(want[k], rel=1e-9, abs=1e-12), (name, k)
+
+
+JAVA_FINE_PROG = """\
+import codegreen.runtime.CodeGreenStandaloneRuntime;
+import java.io.RandomAccessFile;
+public class Fine {
+    static volatile long sink;
+    static void spin(long ns) { long e = System.nanoTime() + ns; while (System.nanoTime() < e) sink++; }
+    static void a() { CodeGreenStandaloneRuntime.checkpoint("a", "Fine.a", "enter"); try { spin(20000L); } finally { CodeGreenStandaloneRuntime.checkpoint("b", "Fine.a", "exit"); } }
+    static void b() { CodeGreenStandaloneRuntime.checkpoint("c", "Fine.b", "enter"); try { spin(20000L); } finally { CodeGreenStandaloneRuntime.checkpoint("d", "Fine.b", "exit"); } }
+    public static void main(String[] x) throws Exception {
+        final String file = x[0];
+        Thread feed = new Thread(new Runnable() { public void run() {
+            try (RandomAccessFile r = new RandomAccessFile(file, "rw")) {
+                for (long v = 0; ; v += 3000) { r.seek(0); r.write(String.format("%012d%n", v).getBytes()); Thread.sleep(1); }
+            } catch (Exception e) { }
+        } }, "feeder");
+        feed.setDaemon(true);
+        feed.start();
+        CodeGreenStandaloneRuntime.checkpoint("m", "Fine.main", "enter");
+        long end = System.nanoTime() + 3000000000L;
+        while (System.nanoTime() < end) { a(); a(); a(); b(); }
+        CodeGreenStandaloneRuntime.checkpoint("n", "Fine.main", "exit");
+    }
+}
+"""
+
+
+def test_java_probe_gives_calls_shorter_than_the_process_cpu_tick_their_cpu_share_of_the_energy(tmp_path):
+    """20 us calls, 3 of a per b, far below the JVM's 10 ms process CPU tick: a call window's own process CPU delta was 0
+    for almost every call, so W_E dropped their energy (java_serial_fine: 99.98 % of calls cpu_unresolved, a and b 3e-5 J
+    while main kept 1667 J). Process CPU is now the integral of the poller's rate: a and b hold most of main's energy at 3:1."""
+    if not (shutil.which("javac") and shutil.which("java")):
+        pytest.skip("javac/java missing")
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "java"
+    (tmp_path / "Fine.java").write_text(JAVA_FINE_PROG)
+    assert subprocess.run(["javac", "-cp", str(rt), "-d", str(tmp_path), str(tmp_path / "Fine.java")]).returncode == 0
+    _fake_rapl(tmp_path / "rapl", [("package-0", 0, 10**12)])
+    ck = tmp_path / "cp.txt"
+    r = subprocess.run(["java", f"-Dcodegreen.rapl.root={tmp_path / 'rapl'}", "-cp", str(tmp_path), "Fine", str(tmp_path / "rapl" / "intel-rapl:0" / "energy_uj")],
+                       capture_output=True, text=True, timeout=120, env={**os.environ, **_java_rapl_env(), "CG_CP_CHECKPOINT_FILE": str(ck)})
+    assert r.returncode == 0, r.stderr
+    sums = {d["name"]: d for d in (json.loads(ln.split("|", 1)[1]) for ln in ck.read_text().splitlines() if ln.startswith("CG_CP_SUM|"))}
+    a, b, main = sums["Fine.a"], sums["Fine.b"], sums["Fine.main"]
+    assert a["calls"] == 3 * b["calls"] and a["cpu_unresolved_calls"] + b["cpu_unresolved_calls"] < 0.05 * (a["calls"] + b["calls"])
+    assert a["excl_we_j"] / (a["excl_we_j"] + b["excl_we_j"]) == pytest.approx(0.75, abs=0.03)
+    assert a["excl_we_j"] + b["excl_we_j"] > 0.5 * main["incl_we_j"] > 0
+
+
+JAVA_STEP_PROG = """\
+import codegreen.runtime.CodeGreenStandaloneRuntime;
+import java.io.RandomAccessFile;
+public class Step {
+    static final long[] POW = { 1L, 10L, 100L, 1000L, 10000L, 100000L, 1000000L, 10000000L, 100000000L, 1000000000L, 10000000000L, 100000000000L };
+    static volatile long sink;
+    static void spin(long ns) { long e = System.nanoTime() + ns; while (System.nanoTime() < e) sink++; }
+    static void a() { CodeGreenStandaloneRuntime.checkpoint("a", "Step.a", "enter"); try { spin(20000L); } finally { CodeGreenStandaloneRuntime.checkpoint("b", "Step.a", "exit"); } }
+    static void b() { CodeGreenStandaloneRuntime.checkpoint("c", "Step.b", "enter"); try { spin(20000L); } finally { CodeGreenStandaloneRuntime.checkpoint("d", "Step.b", "exit"); } }
+    static void w() { CodeGreenStandaloneRuntime.checkpoint("e", "Step.w", "enter"); try { spin(20000L); } finally { CodeGreenStandaloneRuntime.checkpoint("f", "Step.w", "exit"); } }
+    static void until(long end, boolean isA) { while (System.nanoTime() < end) if (isA) a(); else b(); }
+    public static void main(String[] x) throws Exception {
+        final String file = x[0];
+        Thread feed = new Thread(new Runnable() { public void run() {
+            try (RandomAccessFile r = new RandomAccessFile(file, "rw")) {
+                byte[] line = new byte[13];
+                line[12] = '\\n';
+                for (long v = 0; ; v += 3000) {
+                    for (int i = 11, u = 0; i >= 0; i--, u++) line[i] = (byte) ('0' + (v / POW[u]) % 10);
+                    r.seek(0); r.write(line); Thread.sleep(1);
+                }
+            } catch (Exception e) { }
+        } }, "feeder");
+        feed.setDaemon(true);
+        feed.start();
+        long t0 = System.nanoTime();
+        while (System.nanoTime() < t0 + 1000000000L) w();
+        t0 = System.nanoTime();
+        until(t0 + 1000000000L, true);
+        final long stop = t0 + 2000000000L;
+        Thread[] ts = new Thread[3];
+        for (int i = 0; i < ts.length; i++) { ts[i] = new Thread(new Runnable() { public void run() { until(stop, false); } }); ts[i].start(); }
+        until(stop, true);
+        for (Thread t : ts) t.join();
+        until(t0 + 3000000000L, true);
+    }
+}
+"""
+
+
+def test_java_probe_weights_stay_unbiased_when_threads_start_and_stop_mid_run(tmp_path):
+    """1 thread runs a for 1 s, 3 more run b beside it for 1 s, then a alone for 1 s: b's CPU-weighted energy is 1/4 of
+    the total. The process CPU rate was the clock's trailing slope, which lags a thread start or stop by half its span,
+    so the windows after the start got shares clamped at 1 and b came out at 0.34; the rate's pull back to the clock
+    keeps it within a tick."""
+    if not (shutil.which("javac") and shutil.which("java")):
+        pytest.skip("javac/java missing")
+    if (os.cpu_count() or 1) < 5:
+        pytest.skip("needs 4 idle cores beside the feeder")
+    rt = Path(__file__).parent.parent / "codegreen" / "instrumentation" / "language_runtimes" / "java"
+    (tmp_path / "Step.java").write_text(JAVA_STEP_PROG)
+    assert subprocess.run(["javac", "-cp", str(rt), "-d", str(tmp_path), str(tmp_path / "Step.java")]).returncode == 0
+    _fake_rapl(tmp_path / "rapl", [("package-0", 0, 10**12)])
+    ck = tmp_path / "cp.txt"
+    r = subprocess.run(["java", f"-Dcodegreen.rapl.root={tmp_path / 'rapl'}", "-cp", str(tmp_path), "Step", str(tmp_path / "rapl" / "intel-rapl:0" / "energy_uj")],
+                       capture_output=True, text=True, timeout=120, env={**os.environ, **_java_rapl_env(), "CG_CP_CHECKPOINT_FILE": str(ck)})
+    assert r.returncode == 0, r.stderr
+    w = {}
+    for d in (json.loads(ln.split("|", 1)[1]) for ln in ck.read_text().splitlines() if ln.startswith("CG_CP_SUM|")):
+        w[d["name"]] = w.get(d["name"], 0.0) + d["excl_we_j"]
+    assert w["Step.b"] / (w["Step.a"] + w["Step.b"]) == pytest.approx(0.25, abs=0.03)
+
+
+def test_java_runtime_compiles_as_java_6_source(tmp_path):
+    """Java 6 source and API level: compiled by a JDK that still has the 6 level (--release 6 on JDK 9-11, -source 6 on JDK 8)."""
+    rt = Path(__file__).parent.parent / "codegreen/instrumentation/language_runtimes/java"
+    for javac in sorted(Path("/usr/lib/jvm").glob("*/bin/javac")) + [Path(p) for p in [shutil.which("javac")] if p]:
+        for flags in (["--release", "6"], ["-source", "6", "-target", "6"]):
+            r = subprocess.run([str(javac), *flags, "-Xlint:-options", "-d", str(tmp_path), *map(str, rt.rglob("*.java"))], capture_output=True, text=True)
+            if "no longer supported" not in r.stderr and "not supported" not in r.stderr and "invalid flag" not in r.stderr:
+                assert r.returncode == 0, r.stderr
+                return
+    pytest.skip("no JDK with the Java 6 level")
+
+
+def test_native_probe_aggregator_passes_its_hardware_free_test(tmp_path):
+    gxx = shutil.which("g++")
+    if gxx is None:
+        pytest.skip("g++ missing")
+    nemb = Path(__file__).parent.parent / "codegreen" / "measurement"
+    exe = tmp_path / "probe_aggregator_test"
+    r = subprocess.run([gxx, "-std=c++17", "-O1", "-Wall", f"-I{nemb / 'include'}", str(nemb / "tests" / "probe_aggregator_test.cpp"),
+                        str(nemb / "src" / "nemb" / "utils" / "probe_aggregator.cpp"), "-lpthread", "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "PASSED 0 failure(s)" in r.stdout, r.stdout + r.stderr
+
+
+def test_probe_config_keys_are_present_and_the_native_default_mode_aggregates():
+    from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import load_config
+    cfg = load_config()
+    assert cfg["measurement"]["nemb"]["probe_mode"] in ("aggregate", "events") and cfg["measurement"]["nemb"]["probe_mode"] == "aggregate"
+    cal = cfg["instrumentation"]["calibration"]
+    assert cal["enabled"] is True and cal["pairs"] >= 1 and cal["blocks"] >= 1 and cal["marker_namespace"] and cfg["instrumentation"]["probe"]["slope_updates"] >= 2
+
+
+def _cal_frames(cfg, self_ns, child_ns):
+    pre = cfg["marker_namespace"] + "."
+    out = []
+    for b in range(cfg["blocks"]):
+        for kind, wall in (("self", self_ns), ("parent", self_ns + child_ns + 10), ("child", self_ns + 10)):
+            out.append({"name": f"{pre}{kind}.{b}:cal", "calls": cfg["pairs"], "excl_wall_ns": wall * cfg["pairs"], "excl_cpu_ns": wall * cfg["pairs"]})
+    return out
+
+
+def test_python_calibration_is_read_back_from_the_calibration_frames_of_the_aggregate():
+    from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import load_config, split_calibration
+    cfg = load_config()["instrumentation"]["calibration"]
+    user = [{"name": "f:1", "calls": 3, "excl_wall_ns": 5, "excl_cpu_ns": 5}]
+    sums, cal = split_calibration(user + _cal_frames(cfg, 2000, 300), cfg)
+    assert sums == user and cal["c_self_wall_ns"] == 2000 and cal["c_child_wall_ns"] == 300 and cal["c_child_cpu_ns"] == 300 and cal["blocks"] == cfg["blocks"]
+    nocpu = [{**r, "excl_cpu_ns": None} for r in _cal_frames(cfg, 2000, 300)]
+    assert split_calibration(nocpu, cfg)[1]["c_self_cpu_ns"] is None
+    assert split_calibration(user, {**cfg, "enabled": False}) == (user, None)
+
+
+def test_project_readback_folds_native_probe_records_with_split_names():
+    from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import fold_probe_sums, probe_sums
+    recs = [{**r, "name": f"ns::f:{i}"} for i, r in enumerate([{"calls": 2, "incl_uj_raw": 20, "excl_uj_raw": 12, "incl_wall_ns": 200}])]
+    sums = probe_sums(recs + [{"name": "ns::f:7", "calls": 1, "incl_uj_raw": 5, "excl_uj_raw": 5, "incl_wall_ns": 50}], {"7", "0"})
+    assert [(r["name"], r["checkpoint_id"]) for r in sums] == [("ns::f", "0"), ("ns::f", "7")]
+    func = {}
+    fold_probe_sums(sums, func)
+    assert func == {"ns::f": {"inclusive_uj": 25, "exclusive_uj": 17, "time_ns": 250, "calls": 3}}
+
+
+PY_PROBE_PROG = """\
+import sys, threading
+sys.path.insert(0, sys.argv[1])
+import codegreen_runtime as cg
+def burn(n):
+    x = 0
+    for i in range(n): x += i * i
+def f():
+    cg.checkpoint("1", "f", "enter")
+    for _ in range(3):
+        cg.checkpoint("2", "g", "enter"); burn(200000); cg.checkpoint("3", "g", "exit")
+    cg.checkpoint("4", "f", "exit")
+f()
+t = threading.Thread(target=f); t.start(); t.join()
+"""
+
+
+@pytest.mark.needs_energy
+def test_python_runtime_reports_aggregated_probe_records_with_calibration(tmp_path):
+    import jsonschema
+    from codegreen import schemas
+    from codegreen.cli.backends import _nemb_result_block
+    from codegreen.analysis.attribution import exclude_probe_providers
+    prog = tmp_path / "p.py"
+    prog.write_text(PY_PROBE_PROG)
+    rt = Path(__file__).parent.parent / "codegreen/instrumentation/language_runtimes/python"
+    r = subprocess.run([sys.executable, str(prog), str(rt)], capture_output=True, text=True, timeout=300, env={**os.environ, "CODEGREEN_EMIT_RESULT": "1"})
+    assert r.returncode == 0, r.stderr
+    probe = _nemb_result_block(r.stdout)["probe"]
+    assert probe["mode"] == "aggregate" and probe["window"][1]["timestamp"] > probe["window"][0]["timestamp"] and probe["calibration"]["c_self_wall_ns"] > 0
+    by = {(x["os_tid"], x["name"]): x for x in probe["sums"]}
+    assert {n for _, n in by} == {"g:2", "f:1"} and len({t for t, _ in by}) == 2 and all(x["calls"] in (1, 3) for x in by.values())
+    for x in probe["sums"]:
+        jsonschema.validate(x, schemas.load("cp_sum"))
+        assert x["incl_wall_ns"] >= x["excl_wall_ns"] > 0 and x["os_tid"] > 0
+        pu = x["provider_uj"]
+        assert set(pu) == set(probe["providers"]) and abs(sum(v["incl"] for v in pu.values()) - x["incl_uj_raw"]) <= len(pu)
+        assert abs(sum(v["excl_we_j"] for v in pu.values()) - x["excl_we_j"]) < 1e-9
+        left = exclude_probe_providers([x], list(pu)[:1])[0]
+        assert list(left["provider_uj"]) == list(pu)[1:] and left["incl_uj_raw"] == x["incl_uj_raw"] - pu[list(pu)[0]]["incl"]

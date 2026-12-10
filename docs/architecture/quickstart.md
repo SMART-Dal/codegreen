@@ -82,12 +82,6 @@ You should see CodeGreen version and available energy sensors.
 codegreen measure python fibonacci.py
 ```
 
-### Measure with High Precision
-
-```bash
-codegreen measure python app.py --precision high
-```
-
 ### Save Results to JSON
 
 ```bash

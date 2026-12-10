@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "attribution.schema.json",
+  "title": "CodeGreen attribution result: sampled_energy (run, methods) and choose_basis (functions)",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "2"
+    },
+    "run": {
+      "type": "object",
+      "properties": {"energy_j": {"type": "number"}, "dyn_j": {"type": ["number", "null"]}, "static_j": {"type": ["number", "null"]}, "unattributed_j": {"type": "number"}, "unattributed_dyn_j": {"type": ["number", "null"]}, "abs_raw_j": {"type": "number", "minimum": 0}, "abs_dyn_j": {"type": ["number", "null"], "minimum": 0}, "runtime_threads": {"type": "object", "additionalProperties": {"type": "object", "properties": {"raw_j": {"type": "number"}, "dyn_j": {"type": ["number", "null"]}}, "required": ["raw_j", "dyn_j"], "additionalProperties": false}}, "samples_used": {"type": "integer", "minimum": 0}, "samples_outside": {"type": "integer", "minimum": 0}, "negative_intervals": {"type": "integer", "minimum": 0}, "negative_dyn_intervals": {"type": "integer", "minimum": 0}, "valid": {"type": "boolean"}, "invalid_reason": {"type": ["string", "null"]}, "untimed": {"type": "boolean"}, "idle_w": {"type": ["number", "null"]}, "window_ns": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "flags": {"type": "array", "items": {"type": "string"}}, "assumptions": {"type": "array", "items": {"type": "string"}}, "processes": {"type": "integer", "minimum": 1}},
+      "required": ["energy_j", "dyn_j", "static_j", "unattributed_j", "unattributed_dyn_j", "abs_raw_j", "abs_dyn_j", "runtime_threads", "samples_used", "samples_outside", "negative_intervals", "negative_dyn_intervals", "valid", "invalid_reason", "untimed", "idle_w", "window_ns", "flags", "assumptions"],
+      "additionalProperties": false
+    },
+    "methods": {
+      "type": "object",
+      "additionalProperties": {"type": "object", "properties": {"self_raw_j": {"type": "number"}, "total_raw_j": {"type": "number"}, "self_dyn_j": {"type": ["number", "null"]}, "total_dyn_j": {"type": ["number", "null"]}, "self_share": {"type": ["number", "null"]}, "total_share": {"type": ["number", "null"]}, "samples": {"type": "integer", "minimum": 0}, "total_samples": {"type": "integer", "minimum": 0}, "self_share_ci": {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}]}}, "required": ["self_raw_j", "total_raw_j", "self_dyn_j", "total_dyn_j", "self_share", "total_share", "samples", "total_samples", "self_share_ci"], "additionalProperties": false}
+    },
+    "functions": {
+      "type": "object",
+      "additionalProperties": {"type": "object", "properties": {"primary_basis": {"enum": ["sampled", "probe", null]}, "basis_reason": {"enum": ["default_sampled", "rule_probe", "forced_probe", "no_probe", "no_thread_cpu", "short_calls", "short_segments", "no_probe_cost", "probe_dominated", "low_cpu_util"]}, "basis_disagreement": {"type": ["number", "null"], "minimum": 0}}, "required": ["primary_basis", "basis_reason", "basis_disagreement"]}
+    }
+  },
+  "required": ["run", "methods"],
+  "additionalProperties": true
+}

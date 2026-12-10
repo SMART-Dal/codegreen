@@ -4,6 +4,7 @@ Provides runtime energy measurement functionality for instrumented Python code.
 Designed for minimal overhead and high accuracy energy measurements using the NEMB C++ backend.
 """
 
+import bisect
 import time
 import threading
 import json
@@ -20,9 +21,14 @@ from collections import deque
 from datetime import datetime, timezone
 from ctypes import c_double, c_char_p, c_uint64, c_int, byref
 from queue import Queue, Empty, Full
-from typing import Any, Dict, List, Optional, NamedTuple, Tuple
-from dataclasses import dataclass, asdict
+from typing import Any, Collection, Dict, List, Optional, NamedTuple, Tuple
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: no session registry
+    fcntl = None
 
 
 def _iso_utc_now() -> str:
@@ -151,8 +157,6 @@ def _python_monotonic_vs_t_ns_offset_ns(client=None) -> Optional[int]:
     sampling support."""
     if client is None or getattr(client, "lib", None) is None:
         return None
-    if not getattr(client, "_has_timeseries", False):
-        return None
     fn = getattr(client.lib, "nemb_get_time_series_json", None)
     if fn is None:
         return None
@@ -232,6 +236,12 @@ def load_config() -> Dict:
     return out
 
 
+def schema_version(kind: str) -> str:
+    """Version of one output document kind (report.schemas in config.json: run, measure, project, timeseries,
+    calibration, validate, cp_sum)."""
+    return load_config()["report"]["schemas"][kind]
+
+
 def _report_config() -> Dict:
     """Report/quality thresholds (measurement.report in config.json)."""
     return load_config()["measurement"]["report"]
@@ -242,9 +252,40 @@ def _report_config() -> Dict:
 # `codegreen project` injects this one file into user projects: the runtime embeds the verdict in its result block and
 # the CLI imports the same functions for runtimes that only report facts (NEMB's C/C++/Java blocks).
 
+# Keys of earlier releases (the native parser's REMOVED_KEYS, config_loader.cpp): a config still carrying one fails loud.
+REMOVED_CONFIG_KEYS = (
+    ("developer", "removed in 0.6.0, nothing read it; delete it"),
+    ("paths", "removed in 0.6.0, nothing read it; delete it"),
+    ("performance", "removed in 0.6.0, nothing read it; delete it"),
+    ("security", "removed in 0.6.0, nothing read it; delete it"),
+    ("instrumentation.checkpoint_strategy", "removed in 0.6.0, nothing read it; delete it"),
+    ("instrumentation.language_specific", "removed in 0.6.0, nothing read it (language settings live in instrumentation/configs/<language>.json); delete it"),
+    ("instrumentation.track_invocations", "removed in 0.6.0, nothing read it; delete it"),
+    ("instrumentation.track_threads", "removed in 0.6.0, nothing read it; delete it"),
+    ("measurement.nemb.enabled", "removed in 0.6.0, nothing read it; delete it"),
+    ("measurement.nemb.coordinator.cross_validation", "removed in 0.6.0, nothing read it (cross_validation_threshold stays); delete it"),
+    ("measurement.nemb.timing", "removed in 0.6.0, nothing read it; delete it"),
+    ("measurement.nemb.accuracy", "removed in 0.6.0, nothing read it; delete it"),
+    ("measurement.report.run_id_bytes", "removed in 0.6.0, nothing read it; delete it"),
+    ("measurement.report.schema_version", "replaced in 0.6.0 by report.schemas.<kind> (one version per document kind); delete it"),
+    ("measurement.report.validity.min_window_samples", "renamed to min_window_updates in 0.6.0 (it now counts provider updates, default 5); rename it"),
+)
+
+
+def _config_has(cfg: Dict, path: str) -> bool:
+    for key in path.split("."):
+        if not isinstance(cfg, dict) or key not in cfg:
+            return False
+        cfg = cfg[key]
+    return True
+
+
 def _measurement_cfg() -> Dict[str, Any]:
     """measurement.report.validity plus the measurement keys the CLI resolves sensors and toolchains from."""
     m = load_config()["measurement"]
+    stale = [f"  '{path}': {why}" for path, why in REMOVED_CONFIG_KEYS if _config_has(load_config(), path)]
+    if stale:  # every removed or renamed key at once, as the native parser reports them
+        raise ValueError("the config carries keys that were removed or renamed; update it:\n" + "\n".join(stale))
     return {**m["report"]["validity"], "sensor_providers": m["sensor_providers"],
             "default_sensors": m["default_sensors"], "run_sampler_interval_ms": m["run_path"]["sampler_interval_ms"],
             "toolchain": m["toolchain"], "outlier_method": m["report"]["outlier_method"],
@@ -256,12 +297,13 @@ def providers_env(sensors: Optional[List[str]], cfg: Dict[str, Any]) -> Optional
     provider that initializes). Each sensor becomes one strict group of its enabled providers written as
     alternatives (intel_rapl|amd_rapl: the first that initializes)."""
     sel = sensors or cfg["default_sensors"]
+    sel = "all" if sel == "auto" else sel
     known = dict.fromkeys(p for provs in cfg["sensor_providers"].values() for p in provs)
     enabled = [p for p in known if cfg["nemb_providers"][p]["enabled"]]
     if sel == "all":
         if len(enabled) < len(known):
             raise ValueError("measurement.nemb.providers disables a provider while measurement.default_sensors is "
-                             "\"all\"; list the sensors to measure in measurement.default_sensors")
+                             "\"auto\" or \"all\"; list the sensors to measure in measurement.default_sensors")
         return None
     groups = ["|".join(p for p in cfg["sensor_providers"][s] if p in enabled) for s in sel]
     if not all(groups):
@@ -303,13 +345,30 @@ def _run_reasons(run: Dict[str, Any]) -> Dict[str, str]:
     return r
 
 
-def _provider_warnings(sampler: Dict, w: Dict[str, str]) -> None:
-    """Scope labels from the providers' hardware facts (sampler.providers[]). held counts failed power reads that kept
+def _provider_warnings(sampler: Dict, w: Dict[str, str], headline: Optional[Collection[str]] = None) -> None:
+    """Scope labels from the providers' hardware facts (sampler.providers[]); GPU_IN_TOTAL only for a GPU with a domain in
+    `headline` when the caller's total counts one (a Session total counts the default headline only). held counts failed power reads that kept
     the last good value. boundary_held counts boundary reads of a cumulative counter answered with the previous read
     (a fresh read within one update period would discard energy); such an answer misses at most the energy of the span
     it covers, which stays within the counter's own resolution unless boundary_held_max_ns exceeds its update interval."""
     names = [p["name"] for p in sampler["providers"]]
-    gpu = [p["name"] for p in sampler["providers"] if p["hardware_type"] == "gpu"]
+    lost = {p["name"]: p["domains"] or [p["name"]] for p in sampler["providers"] if p["lost"]}
+    if lost:
+        w["PROVIDER_LOST"] = (w.get("PROVIDER_LOST", "") + f" provider(s) stopped reading mid-run; their domains have no "
+                              f"value (null) and the totals exclude them, before the loss as after: {lost}").strip()
+    w.update(sampler["warnings"])  # raised by the sampler itself, e.g. SAMPLER_SHARES_WORKLOAD_CPUS (unpinned: no free CPU)
+    reg = sampler["registry"]  # None: the producer (Java poller) does not register sessions yet
+    if reg is not None and reg["mechanism"] == "none":
+        w["REGISTRY_UNAVAILABLE"] = ("no session registry mechanism works here (or measurement.nemb.session_registry_mechanism "
+                                     "is none): concurrent measurements cannot be detected")
+    elif reg is not None and not reg["shared"]:
+        w["REGISTRY_PER_USER"] = (f"the session registry is per user ({reg['mechanism']}, {reg['dir']}): only this user's "
+                                  "concurrent measurements are detected; see measurement.nemb.session_registry_dir")
+    if sampler["concurrent_sessions"]:
+        w["CONCURRENT_MEASUREMENT"] = (f"{len(sampler['concurrent_sessions'])} other measurement session(s) were live on this "
+                                       f"host ({sampler['concurrent_sessions'][:3]}); the counters are system-wide, so their "
+                                       "energy can be in this measurement")
+    gpu = [p["name"] for p in sampler["providers"] if p["hardware_type"] == "gpu" and (headline is None or _provider_domains(p) & set(headline))]
     if gpu and len(gpu) < len(names):
         w["GPU_IN_TOTAL"] = (f"total sums GPU provider(s) {gpu} with {sorted(set(names) - set(gpu))}; select sensors "
                              "with --sensors or measurement.default_sensors")
@@ -327,9 +386,10 @@ def _provider_stalls(sampler: Dict, cfg: Dict[str, Any], r: Dict[str, str]) -> N
     """A provider that stops reporting mid-run: from its own facts, no successful read (readings 0), cumulative energy
     unchanged over successful reads (max_stall_ns), or no successful read since the last provider's (last_ns), longer
     than provider_stall_resolutions of its resolution (update interval, or the sampler interval when slower). Counted
-    and named, never filled. max_stall_ns None: the producer does not track stalls (Java poller)."""
+    and named, never filled. max_stall_ns None: the producer does not track stalls (Java poller). A provider marked
+    lost (failed reads) is not a stall: PROVIDER_LOST names it and its domains read null."""
     end, lost = max(p["last_ns"] for p in sampler["providers"]), {}
-    for p in sampler["providers"]:
+    for p in (p for p in sampler["providers"] if not p["lost"]):  # a lost provider is PROVIDER_LOST, a warning
         limit = cfg["provider_stall_resolutions"] * max(p["update_interval_ms"], sampler["interval_ms_max"]) * 1e6
         quiet = max(end - p["last_ns"], p["max_stall_ns"] or 0)
         if not p["readings"] or quiet > limit:
@@ -371,11 +431,121 @@ def resolution_ns(sampler: Dict, validity: Optional[Dict] = None, boundary: bool
     return max((min if finest else max)(ms) * 1e6, gap)
 
 
+def _provider_domains(p: Dict) -> set:
+    return set(p["domains"]) or {p["name"]}  # a provider that lists no domains (the Java poller) stands for itself
+
+
+def sampler_domains(sampler: Dict, without: Collection[str] = ()) -> set:
+    """Domains of the sampler's providers other than those named in `without`."""
+    return {d for p in sampler["providers"] if p["name"] not in without for d in _provider_domains(p)}
+
+
+def default_headline(sampler: Dict, cfg: Dict[str, Any]) -> set:
+    """The static headline set when no sensors policy exists (the Session API): the domains of the providers of the kinds
+    in measurement.report.validity.headline_hardware_types (CPU/package by default). A command with a sensors policy
+    passes its own set (the CLI: every domain but a GPU without evidence of use) instead. With no provider of those kinds every
+    provider is headline."""
+    kinds = set(cfg["headline_hardware_types"])
+    return {d for p in sampler["providers"] if p["hardware_type"] in kinds for d in _provider_domains(p)} or sampler_domains(sampler)
+
+
+_WINDOW_CODES = ("TOTAL_BELOW_RESOLUTION", "WINDOW_BELOW_PROVIDER_RESOLUTION")
+
+
+def provider_window_updates(sampler: Dict, checkpoints: Optional[List[Dict]]) -> Dict[str, float]:
+    """Root window (first to last marker, else the sampler's span) in each non-lost provider's resolutions,
+    max(sampler interval, update_interval_ms): the native `window_updates` when the producer reports it, else computed."""
+    if checkpoints and len(checkpoints) >= 2:
+        ts = [m["timestamp"] for m in checkpoints]
+        window_ns = max(ts) - min(ts)
+    else:
+        window_ns = sampler["last_ns"] - sampler["first_ns"]
+    return {p["name"]: p["window_updates"] if p.get("window_updates") is not None
+            else window_ns / (max(sampler["interval_ms_max"], p["update_interval_ms"]) * 1e6)
+            for p in sampler["providers"] if not p["lost"]}
+
+
+def window_verdict(updates: Dict[str, float], provider_domains: Dict[str, set], headline: set,
+                   need: float) -> Tuple[List[str], List[str]]:
+    """(fatal, warned) providers of a window: updates is each provider's window length in its own resolutions, provider_domains
+    its domains, headline the headline domain set. A provider below `need` updates is fatal when any of its domains is
+    headline, else only warned (and left out of per-function energy, exclude_providers)."""
+    below = [p for p, u in updates.items() if u < need]
+    return ([p for p in below if provider_domains[p] & headline], [p for p in below if not provider_domains[p] & headline])
+
+
+def _window_verdict_of(checkpoints: Optional[List[Dict]], sampler: Dict, cfg: Dict[str, Any],
+                       headline: Optional[Collection[str]] = None) -> Tuple[Dict, List[str], List[str]]:
+    updates = provider_window_updates(sampler, checkpoints)
+    fatal, warned = window_verdict(updates, {p["name"]: _provider_domains(p) for p in sampler["providers"]},
+                                   default_headline(sampler, cfg) if headline is None else set(headline), cfg["min_window_updates"])
+    return updates, fatal, warned
+
+
+def _window_findings(checkpoints: Optional[List[Dict]], sampler: Dict, cfg: Dict[str, Any],
+                     headline: Optional[Collection[str]] = None) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """(fatal, warning) window codes: TOTAL_BELOW_RESOLUTION for a headline provider below min_window_updates,
+    WINDOW_BELOW_PROVIDER_RESOLUTION for any other."""
+    updates, fatal, warned = _window_verdict_of(checkpoints, sampler, cfg, headline)
+    need = cfg["min_window_updates"]
+    def holds(ps: List[str]) -> str:
+        return "the window holds " + ", ".join(f"{updates[p]:.1f} update(s) of {p}" for p in ps) + f" (< {need}"
+    return ({"TOTAL_BELOW_RESOLUTION": holds(fatal) + " for a headline provider)"} if fatal else {},
+            {"WINDOW_BELOW_PROVIDER_RESOLUTION": holds(warned) + "): its domains are left out of per-function energy and the total"} if warned else {})
+
+
+def with_headline(validity: Dict[str, Any], checkpoints: Optional[List[Dict]], sampler: Optional[Dict], cfg: Dict[str, Any],
+                  headline: Collection[str]) -> Dict[str, Any]:
+    """`validity` judged against `headline`, the domains of the run's headline energy (the CLI's sensors policy, known only
+    after the run), instead of the static default the measured process used: the window codes are re-derived, and a
+    fatal reason that only providers outside the headline raise (a stall or counter divergence of a GPU the run did not
+    use) becomes a warning with the same code naming those providers. A reason a headline provider raises too stays fatal."""
+    if sampler is None:
+        return validity
+    r, w = _window_findings(checkpoints, sampler, cfg, headline)
+    detail = {**{k: v for k, v in validity["detail"].items() if k not in _WINDOW_CODES}, **r}
+    warnings = {**{k: v for k, v in validity["warnings"].items() if k not in _WINDOW_CODES}, **w}
+    provs = sampler["providers"]
+    outside = [p for p in provs if not _provider_domains(p) & set(headline)]
+    if outside and len(outside) < len(provs):
+        sub = lambda ps: measurement_validity(None, {**sampler, "providers": ps}, {}, cfg)["reasons"]
+        out, inn = sub(outside), sub([p for p in provs if p not in outside])
+        names = [p["name"] for p in outside]
+        for c in (c for c in out if c not in inn and c in detail and c not in _WINDOW_CODES):
+            warnings[c] = f"outside the headline domains (provider(s) {names}): {detail.pop(c)}"
+    return _validity(detail, warnings)
+
+
+def window_excluded_providers(checkpoints: Optional[List[Dict]], sampler: Optional[Dict], cfg: Dict[str, Any],
+                              headline: Optional[Collection[str]] = None) -> List[str]:
+    """Non-headline providers whose resolution the window is too short for: WINDOW_BELOW_PROVIDER_RESOLUTION, left out of
+    per-function energy and totals through exclude_providers."""
+    return _window_verdict_of(checkpoints, sampler, cfg, headline)[2] if sampler else []
+
+
+def exclude_providers(checkpoints: List[Dict], names: List[str]) -> List[Dict]:
+    """Markers with each `joules` recomputed from provider_j less `names` (the window markers of a probe aggregate
+    included)."""
+    if not names:
+        return checkpoints
+    return [{**m, "joules": sum(j for p, j in m["provider_j"].items() if p not in names)} for m in checkpoints]
+
+
+def window_resolution_ns(sampler: Dict, cfg: Dict[str, Any], headline: Optional[Collection[str]] = None) -> float:
+    """Resolution of a measured window: the slowest non-lost headline provider's (resolution_ns), so a window of
+    min_window_updates of them holds that many updates of every headline provider."""
+    head_domains = default_headline(sampler, cfg) if headline is None else set(headline)
+    live = [p for p in sampler["providers"] if not p["lost"]]
+    head = [p for p in live if _provider_domains(p) & head_domains] or live or sampler["providers"]
+    return resolution_ns({**sampler, "providers": head})
+
+
 def measurement_validity(checkpoints: Optional[List[Dict]], sampler: Optional[Dict], run: Dict[str, Any],
-                         cfg: Dict[str, Any]) -> Dict[str, Any]:
+                         cfg: Dict[str, Any], peak_threads: int = 0) -> Dict[str, Any]:
     """Validity of one checkpointed run: {status, reasons (fatal), detail, warnings}.
     checkpoints: the result block's markers, or None when the runtime aggregated frames in-process (no markers to
-    check). sampler: the ABI 4 sampler block; its marker_reads selects measurement.report.validity.gap_policy.
+    check; a probe aggregate passes its two window markers and its peak_threads, the most threads inside frames at once).
+    sampler: the ABI 4 sampler block; its marker_reads selects measurement.report.validity.gap_policy.
     run: the launcher's facts (_run_reasons); empty inside the measured process."""
     r, w = _run_reasons(run), {}
     if checkpoints is not None and len(checkpoints) < 2:
@@ -409,32 +579,39 @@ def measurement_validity(checkpoints: Optional[List[Dict]], sampler: Optional[Di
                                "measurement.report.max_checkpoints")
     if sampler["wrapped"]:
         r["BUFFER_WRAPPED"] = f"ring buffer of {sampler['buffer_capacity']} readings overwrote the start of the run"
-    if sampler["readings"] < cfg["min_window_samples"]:
-        r["TOTAL_BELOW_RESOLUTION"] = f"{sampler['readings']} reading(s) < {cfg['min_window_samples']}"
+    wr, ww = _window_findings(checkpoints, sampler, cfg)  # no markers: the sampler's whole span
+    r.update(wr)
+    w.update(ww)
     clamped = [m["checkpoint_id"] for m in checkpoints or [] if m["clamp"] != "none"]
     if clamped:
         r["MARKER_CLAMPED"] = f"{len(clamped)} marker(s) outside the sampled range (first {clamped[0]})"
     if checkpoints and len(checkpoints) >= 2:
         cps = sorted(checkpoints, key=lambda m: m["timestamp"])
-        span = cps[-1]["ri"] - cps[0]["ri"]
-        if span < cfg["min_window_samples"]:
-            r["TOTAL_BELOW_RESOLUTION"] = f"root window spans {span} reading(s) < {cfg['min_window_samples']}"
         if any(b["joules"] < a["joules"] for a, b in zip(cps, cps[1:])):
             r["NEGATIVE_ENERGY"] = "cumulative energy decreases between markers"
         elif cps[-1]["joules"] == cps[0]["joules"]:
             r["ZERO_ENERGY"] = "root window measured 0 J"
-        peak = _thread_overlap(cps)
+        peak = max(_thread_overlap(cps), peak_threads)
         if peak > 1:
-            w["OVERLAPPING_THREADS"] = (f"up to {peak} threads inside instrumented frames at once; each frame is "
-                                        "charged the whole package energy, so concurrent exclusive energies overlap")
+            w["OVERLAPPING_THREADS"] = (f"up to {peak} threads inside instrumented frames at once; the raw window energies each span the whole package "
+                                        "energy and overlap, the CPU-weighted (W_E) energies scale each window by its thread's share of process CPU")
     return _validity(r, w)
 
 
 def run_validity(energies: List[Optional[float]], mean_s: float, sampler: Optional[Dict],
-                 cfg: Dict[str, Any]) -> Dict[str, Any]:
+                 cfg: Dict[str, Any], lost: Optional[Dict[str, List[str]]] = None,
+                 headline: Optional[Collection[str]] = None) -> Dict[str, Any]:
     """Validity of boundary-read runs (`codegreen run`, measure-workload): energies are the signed per-run readings,
-    None where the read failed; the minimum mean duration is min_run_updates resolutions (resolution_ns)."""
+    None where the read failed; the mean duration must span min_run_updates resolutions of every provider, each in its
+    own boundary resolution: a headline provider below it is fatal (RUN_BELOW_RESOLUTION), any other only warned
+    (COARSE_PROVIDER_RESOLUTION), by the same window_verdict as a root window; headline is the run's headline domains
+    (default: default_headline). lost:
+    {provider: domains} of providers that failed at a boundary read in any repetition and were left out of all of them
+    (PROVIDER_LOST, a warning: every repetition sums the same domain set)."""
     n, r, w = len(energies), {}, {}
+    if lost:
+        w["PROVIDER_LOST"] = (f"provider(s) failed at a boundary read in at least one run; they and their domains are left "
+                              f"out of every run: {lost}")
     for code, k, what in (("PROVIDER_READ_FAILED", sum(e is None for e in energies), "failed to read energy"),
                           ("NEGATIVE_ENERGY_RUNS", sum(e is not None and e < 0 for e in energies), "read negative energy"),
                           ("ZERO_ENERGY_RUNS", sum(e == 0 for e in energies), "read no energy")):
@@ -450,13 +627,15 @@ def run_validity(energies: List[Optional[float]], mean_s: float, sampler: Option
     if integrated:
         w["RUN_POWER_INTEGRATED"] = (f"run energy of {integrated} integrates sampled power (no energy counter at the run "
                                      "boundaries): it depends on the sampler interval and misses changes between samples")
-    floor_s = cfg["min_run_updates"] * resolution_ns(sampler, boundary=True, finest=True) / 1e9
-    if mean_s < floor_s:
-        r["RUN_BELOW_RESOLUTION"] = f"mean duration {mean_s:.6f} s < {cfg['min_run_updates']} resolutions ({floor_s} s)"
-    elif mean_s < (slow_s := cfg["min_run_updates"] * resolution_ns(sampler, boundary=True) / 1e9):
-        coarse = [p["name"] for p in sampler["providers"] if p["update_interval_ms"] * 1e-3 * cfg["min_run_updates"] > mean_s]
-        w["COARSE_PROVIDER_RESOLUTION"] = (f"mean duration {mean_s:.6f} s < {cfg['min_run_updates']} update intervals of "
-                                           f"{coarse} ({slow_s} s): their share of the total is not resolved; select sensors with --sensors")
+    updates = {p["name"]: mean_s * 1e9 / resolution_ns({**sampler, "providers": [p]}, boundary=True) for p in sampler["providers"] if not p["lost"]}
+    need = cfg["min_run_updates"]
+    fatal, coarse = window_verdict(updates, {p["name"]: _provider_domains(p) for p in sampler["providers"]},
+                                   default_headline(sampler, cfg) if headline is None else set(headline), need)
+    if fatal:
+        r["RUN_BELOW_RESOLUTION"] = f"mean duration {mean_s:.6f} s holds {', '.join(f'{updates[p]:.1f} update(s) of {p}' for p in fatal)} (< {need} for a headline provider)"
+    if coarse:
+        w["COARSE_PROVIDER_RESOLUTION"] = (f"mean duration {mean_s:.6f} s holds {', '.join(f'{updates[p]:.1f} update(s) of {p}' for p in coarse)} (< {need}): "
+                                           "their share of the total is not resolved; select sensors with --sensors")
     return _validity(r, w)
 
 
@@ -466,37 +645,52 @@ def task_checks(tasks: List[Dict[str, Any]], sampler: Dict, cfg: Dict[str, Any],
     read while another task was open; a counter read there would discard the open task's energy (about half a counter
     update period per read), so the backend answers it from the last counter read plus the power integral since: those
     providers (energy_source integrated_power) give that task integrated power, like every task of a provider whose
-    boundary_source is integrated_power (TASK_POWER_INTEGRATED). A task shorter than min_run_updates of its resolution
-    (update interval; the sampler interval too where power is integrated) is TASK_BELOW_RESOLUTION."""
-    _provider_warnings(sampler, w)
+    boundary_source is integrated_power (TASK_POWER_INTEGRATED). Each task is judged by window_verdict against the static
+    default headline (a Session has no sensors policy): shorter than min_run_updates of a headline provider's resolution
+    (update interval; the sampler interval too where power is integrated) is TASK_BELOW_RESOLUTION, of any other
+    provider WINDOW_BELOW_PROVIDER_RESOLUTION (both warnings: a task is advisory)."""
+    domains, headline = {p["name"]: _provider_domains(p) for p in sampler["providers"]}, default_headline(sampler, cfg)
+    _provider_warnings(sampler, w, headline)
     _counter_divergence(sampler, cfg, r, w)
     _provider_stalls(sampler, cfg, r)
-    iv, integrated, short = sampler["interval_ms_max"], {}, []
+    iv, integrated, short, short_other = sampler["interval_ms_max"], {}, [], {}
     for t in tasks:
         integ = [p["name"] for p in sampler["providers"] if p["boundary_source"] == "integrated_power"
                  or (t["shared_boundary"] and p["energy_source"] == "integrated_power")]
         for n in integ:
             integrated.setdefault(n, []).append(t["name"])
-        res_ms = max(max(p["update_interval_ms"] or iv, iv) if p["name"] in integ else p["update_interval_ms"] or iv
-                     for p in sampler["providers"])
-        if t["duration_s"] < cfg["min_run_updates"] * res_ms / 1e3:
-            short.append(t["name"])
+        updates = {p["name"]: t["duration_s"] * 1e3 / (max(p["update_interval_ms"] or iv, iv) if p["name"] in integ else p["update_interval_ms"] or iv)
+                   for p in sampler["providers"] if not p["lost"]}
+        fatal, warned = window_verdict(updates, domains, headline, cfg["min_run_updates"])
+        short += [t["name"]] * bool(fatal)
+        for n in warned:
+            short_other.setdefault(n, []).append(t["name"])
     if integrated:
         w["TASK_POWER_INTEGRATED"] = (f"task energy integrates sampled power (shared boundary or no energy counter): "
                                       f"{ {n: f'{len(v)} task(s), first {v[:3]}' for n, v in integrated.items()} }")
     if short:
-        w["TASK_BELOW_RESOLUTION"] = (f"{len(short)} task(s) shorter than {cfg['min_run_updates']} provider resolutions "
+        w["TASK_BELOW_RESOLUTION"] = (f"{len(short)} task(s) shorter than {cfg['min_run_updates']} resolutions of a headline provider "
                                       f"(first {short[:3]}): their energy is not resolved")
+    if short_other:
+        w["WINDOW_BELOW_PROVIDER_RESOLUTION"] = (f"task(s) shorter than {cfg['min_run_updates']} resolutions of a provider outside the headline "
+                                                 f"({ {n: f'{len(v)} task(s), first {v[:3]}' for n, v in short_other.items()} }): its share of those tasks is not resolved")
 
 
 def function_quality(d: Dict[str, Any], res_ns: float, cfg: Dict[str, Any]) -> str:
     """Per-function verdict shared by `measure` and `project`: measured when the mean call spans measured_min_factor
     resolutions and every call spans as many sampler readings (reading indices, when the markers carry them);
-    aggregate_only when only the summed time spans aggregate_min_factor resolutions; below_resolution otherwise."""
+    aggregate_only when only the summed time spans aggregate_min_factor resolutions; below_resolution otherwise.
+    Two flags of _replay_checkpoint_events replace measured and aggregate_only: provider_lost when a call's enter or
+    exit marker has a provider in the total with no valid reading on one side (its value there is its nearest valid
+    one), and gap_spanned when a call's enter or exit marker interpolates across a gap in a provider's readings (a
+    cumulative counter makes a gap strictly inside the window harmless). provider_lost wins."""
     f = cfg["measured_min_factor"]
     per_call = d["time_ns"] >= f * res_ns * d["calls"] and ("min_window_samples" not in d or d["min_window_samples"] >= f)
-    return ("measured" if per_call else "aggregate_only" if d["time_ns"] >= cfg["aggregate_min_factor"] * res_ns
-            else "below_resolution")
+    q = ("measured" if per_call else "aggregate_only" if d["time_ns"] >= cfg["aggregate_min_factor"] * res_ns
+         else "below_resolution")
+    if q == "below_resolution":
+        return q
+    return "provider_lost" if d.get("provider_lost") else "gap_spanned" if d.get("gap_spanned") else q
 
 
 def _merge_samplers(samplers: List[Dict]) -> Optional[Dict]:
@@ -507,8 +701,15 @@ def _merge_samplers(samplers: List[Dict]) -> Optional[Dict]:
     if len({s["marker_reads"] for s in samplers}) != 1:
         raise ValueError(f"processes of one run read markers differently: {[s['marker_reads'] for s in samplers]}")
     out, prov = dict(samplers[0]), {}
-    for k in ("readings", "rejected_readings", "failed_reads", "dropped_checkpoints"):
+    for k in ("readings", "rejected_readings", "failed_reads", "dropped_checkpoints", "partial_readings", "gaps_over_threshold"):
         out[k] = sum(s[k] for s in samplers)
+    out["gap_hist"] = {"edges_ns": samplers[0]["gap_hist"]["edges_ns"],
+                       "counts": [sum(c) for c in zip(*(s["gap_hist"]["counts"] for s in samplers))]}
+    # reading indices are per process: one process keeps its list, several are keyed by pid (else position) for the replay
+    out["gap_indices"] = samplers[0]["gap_indices"] if len(samplers) == 1 else {
+        str(s.get("pid", i)): s["gap_indices"] for i, s in enumerate(samplers)}
+    out["warnings"] = {k: v for s in samplers for k, v in s["warnings"].items()}
+    out["concurrent_sessions"] = list({c["pid"]: c for s in samplers for c in s["concurrent_sessions"]}.values())
     for k in ("max_gap_ns", "median_gap_ns", "interval_ms_max", "last_ns"):
         out[k] = max(s[k] for s in samplers)
     for k in ("interval_ms_min", "first_ns", "affinity_cpus", "sampler_affinity_cpus"):
@@ -519,7 +720,8 @@ def _merge_samplers(samplers: List[Dict]) -> Optional[Dict]:
             c = q["counter_check"].setdefault(d, dict.fromkeys(k, 0))
             for f, v in k.items():
                 c[f] += v
-        q.update(rejected=q["rejected"] + p["rejected"], held=q["held"] + p["held"],
+        q.update(rejected=q["rejected"] + p["rejected"], held=q["held"] + p["held"], lost=q["lost"] or p["lost"],
+                 lost_ns=max(q["lost_ns"], p["lost_ns"]), domains=list(dict.fromkeys(q["domains"] + p["domains"])),
                  boundary_held=q["boundary_held"] + p["boundary_held"],
                  boundary_held_max_ns=max(q["boundary_held_max_ns"], p["boundary_held_max_ns"]),
                  readings=q["readings"] + p["readings"], last_ns=max(q["last_ns"], p["last_ns"]),
@@ -534,23 +736,104 @@ def _poller_sampler(records: List[Dict]) -> Optional[Dict]:
     runtime). A poller keeps no ring buffer, no gap distribution and no rejected readings, so those keys take what it
     does know: the configured interval for interval_ms_min/max, the mean gap for median_gap_ns (gap_statistic mean).
     It takes no boundary reads, so its providers report no boundary holds and no counter_check; its one provider's
-    reads are the poller's (readings, last_ns), and it does not track stalls (max_stall_ns None)."""
+    reads are the poller's (readings, last_ns), and it does not track stalls (max_stall_ns None). Until the poller
+    emits the ABI 5 keys (lost, lost_ns, domains per provider; partial_readings, gap_threshold_ns, gaps_over_threshold,
+    gap_hist, gap_indices, registry, concurrent_sessions per record) they take the neutral values here."""
     if len({r["interval_ms"] for r in records}) > 1:
         raise ValueError(f"processes of one run polled at different periods: {sorted({r['interval_ms'] for r in records})} ms")
     return _merge_samplers([{"interval_ms_min": r["interval_ms"], "interval_ms_max": r["interval_ms"],
                              "median_gap_ns": (r["last_ns"] - r["first_ns"]) / (r["readings"] - 1) if r["readings"] > 1 else 0,
                              "gap_statistic": "mean", "rejected_readings": 0, "wrapped": False, "buffer_capacity": None,
-                             "dropped_checkpoints": 0, **r,
+                             "dropped_checkpoints": 0, "partial_readings": 0, "sampler_cpu": None, "warnings": {}, "gap_threshold_ns": 0,
+                             "gaps_over_threshold": 0, "gap_hist": {"edges_ns": [], "counts": []}, "gap_indices": [],
+                             "registry": None, "concurrent_sessions": [], **r,
                              "providers": [{"boundary_held": 0, "boundary_held_max_ns": 0, "counter_check": {},
-                                            "readings": r["readings"], "last_ns": r["last_ns"], "max_stall_ns": None, **p}
+                                            "readings": r["readings"], "last_ns": r["last_ns"], "max_stall_ns": None,
+                                            "lost": False, "lost_ns": 0, "domains": [], **p}
                                            for p in r["providers"]]}
                             for r in records])
 
 
-def _checkpoint_events(measurements: List[Dict], known_ids) -> list:
+def _split_marker(rest: str, known_ids) -> tuple:
+    """(name, checkpoint id) of a marker's `name:id` part; names may contain ':' (C++ scopes), so the id is the
+    suffix that matches an instrumented checkpoint id."""
+    return next(((rest[:i], rest[i + 1:]) for i, c in enumerate(rest) if c == ":" and rest[i + 1:] in known_ids),
+                rest.rpartition(":")[::2])
+
+
+def probe_sums(sums: List[Dict], known_ids) -> List[Dict]:
+    """NEMB's aggregated probe records (the result block's probe.sums, CG_CP_SUM v2) with `name` split into the
+    function name and `checkpoint_id` (their frame key is `name:id`)."""
+    return [{**r, **dict(zip(("name", "checkpoint_id"), _split_marker(r["name"], known_ids)))} for r in sums]
+
+
+def _median(values: List[float]) -> float:
+    v = sorted(values)
+    return v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2
+
+
+def split_calibration(sums: List[Dict], cal_cfg: Dict) -> Tuple[List[Dict], Optional[Dict]]:
+    """(sums without the calibration frames, the calibration meta). Frames `<namespace>.<kind>.<block>` (kind self,
+    parent, child) come from `calibrate_probes`: per block c_self is the empty frame's exclusive wall / CPU per call and
+    c_child the parent's exclusive excess over its one child's own, per parent call; the meta carries their medians over the blocks
+    (the Java runtime's `calibration` block, in ns; cpu null where the runtime has no thread CPU clock). None when
+    calibration is disabled or no probe ran (a process that never reached an instrumented point, e.g. a Session)."""
+    if not cal_cfg["enabled"]:
+        return sums, None
+    prefix = cal_cfg["marker_namespace"] + "."
+    frames = {r["name"].partition(":")[0]: r for r in sums if r["name"].startswith(prefix)}
+    if not frames:
+        return sums, None
+    out = {f"c_{k}_{c}_ns": [] for k in ("self", "child") for c in ("wall", "cpu")}
+    for b in range(cal_cfg["blocks"]):
+        s, p, c = (frames[f"{prefix}{k}.{b}"] for k in ("self", "parent", "child"))
+        for clock in ("wall", "cpu"):
+            if s[f"excl_{clock}_ns"] is None:
+                continue
+            out[f"c_self_{clock}_ns"].append(s[f"excl_{clock}_ns"] / s["calls"])
+            out[f"c_child_{clock}_ns"].append((p[f"excl_{clock}_ns"] - c[f"excl_{clock}_ns"]) / p["calls"])
+    meta = {"enabled": True, "pairs": cal_cfg["pairs"], "blocks": cal_cfg["blocks"], **{k: _median(v) if v else None for k, v in out.items()}}
+    return [r for r in sums if not r["name"].startswith(prefix)], meta
+
+
+_calibrated = False
+_calibration_lock = threading.Lock()
+_CAL_ID = "cal"  # checkpoint id of the calibration frames: they run the real checkpoint() path but are not counted as probes
+
+
+def calibrate_probes() -> None:
+    """Once, at the first probe of the run: `instrumentation.calibration.blocks` blocks of `pairs` empty enter/exit pairs
+    and of `pairs` parent frames with one empty child each, through the real `checkpoint()` path, as frames of the calibration
+    namespace (distinct names per block; NEMB aggregates them but keeps them out of the root window and the marker
+    cap). `split_calibration` reads them back from the report. The cap-progress count skips them and its clock restarts
+    when they end; the calibrating thread's CPU time (spin included) is the `calibration_cpu_ns` NEMB's probe block carries."""
+    global _calibrated
+    with _calibration_lock:
+        if _calibrated:
+            return
+        _calibrated = True
+        cfg = load_config()["instrumentation"]["calibration"]
+        if not cfg["enabled"]:
+            return
+        for b in range(cfg["blocks"]):
+            pre = f"{cfg['marker_namespace']}."
+            for _ in range(cfg["pairs"]):
+                checkpoint(_CAL_ID, f"{pre}self.{b}", "enter")
+                checkpoint(_CAL_ID, f"{pre}self.{b}", "exit")
+            for _ in range(cfg["pairs"]):
+                checkpoint(_CAL_ID, f"{pre}parent.{b}", "enter")
+                checkpoint(_CAL_ID, f"{pre}child.{b}", "enter")
+                checkpoint(_CAL_ID, f"{pre}child.{b}", "exit")
+                checkpoint(_CAL_ID, f"{pre}parent.{b}", "exit")
+        _progress.update(t0=time.monotonic(), last=time.monotonic())
+
+
+def _checkpoint_events(measurements: List[Dict], known_ids, source: Optional[str] = None) -> list:
     """Replay events from NEMB measurements. Markers are `type:name:id#inv_N_t<thread>` with cumulative
     joules. Names may contain ':' (C++ scopes), so the id is the suffix that matches an instrumented
-    checkpoint id. The 7th element is the sampler reading index (ri, ABI 4) or None."""
+    checkpoint id. Elements 7 to 9 are the sampler reading index (ri, ABI 4) or None, whether the marker carries
+    provider_clamped (a provider in the total has no valid reading on one side of it), and `source`, the key of the
+    process the markers come from (selects its gap_indices in _replay_checkpoint_events)."""
     splits, events = {}, []
     for m in measurements:
         marker, sep, inv = m["checkpoint_id"].rpartition("#inv_")
@@ -558,31 +841,38 @@ def _checkpoint_events(measurements: List[Dict], known_ids) -> list:
             raise ValueError(f"NEMB checkpoint without invocation suffix: {m['checkpoint_id']!r}")
         cp_type, _, rest = marker.partition(":")
         if rest not in splits:
-            splits[rest] = next(((rest[:i], rest[i + 1:]) for i, c in enumerate(rest)
-                                 if c == ":" and rest[i + 1:] in known_ids), rest.rpartition(":")[::2])
+            splits[rest] = _split_marker(rest, known_ids)
         name, cp_id = splits[rest]
         events.append((cp_type, name, cp_id, int(m["timestamp"]), round(m["joules"] * 1e6), inv.rpartition("_t")[2],
-                       m.get("ri")))
+                       m.get("ri"), bool(m.get("provider_clamped")), source))
     events.sort(key=lambda e: e[3])
     return events
 
 
-def _replay_checkpoint_events(events, func_data: dict) -> set:
+def _replay_checkpoint_events(events, func_data: dict, gap_indices=()) -> set:
     """Replay enter/exit events on per-thread call stacks into func_data
     (name -> inclusive_uj, exclusive_uj, time_ns, calls). Exits without a
     matching frame are ignored; abandoned inner frames are unwound. Every matched
     exit counts and energies stay signed: a decreasing counter is NEGATIVE_ENERGY in
     measurement_validity, never dropped here. Events carrying
     sampler reading indices (7th element) also record min_window_samples, the fewest
-    readings inside any call. Returns the (name, checkpoint_id) pairs seen."""
+    readings inside any call. Only the two markers of a call decide what its energy rests on, so a call is flagged
+    gap_spanned when its enter or exit marker has a reading index in gap_indices (the sorted sampler.gap_indices: reading
+    indices a marker interpolates across a hole in a provider's readings from; a dict of such lists keyed by event
+    source for several processes), and provider_lost when either marker carries provider_clamped (8th element).
+    Returns the (name, checkpoint_id) pairs seen."""
     stacks, seen = {}, set()
-    for cp_type, name, cp_id, ts, energy, tid, *ri in events:
-        ri = ri[0] if ri else None
+    for cp_type, name, cp_id, ts, energy, tid, *rest in events:
+        ri = rest[0] if rest else None
+        clamped = rest[1] if len(rest) > 1 else False
+        source = rest[2] if len(rest) > 2 else None
+        gaps = gap_indices.get(source, ()) if isinstance(gap_indices, dict) else gap_indices
+        in_gap = ri is not None and (g := bisect.bisect_left(gaps, ri)) < len(gaps) and gaps[g] == ri
         seen.add((name, cp_id))
         d = func_data.setdefault(name, {"inclusive_uj": 0, "exclusive_uj": 0, "time_ns": 0, "calls": 0})
         stack = stacks.setdefault(tid, [])
         if cp_type == "enter":
-            stack.append([name, ts, energy, 0, ri])
+            stack.append([name, ts, energy, 0, ri, in_gap, clamped])
             continue
         if cp_type != "exit":
             continue
@@ -598,9 +888,26 @@ def _replay_checkpoint_events(events, func_data: dict) -> set:
         d["calls"] += 1
         if ri is not None and frame[4] is not None:
             d["min_window_samples"] = min(d.get("min_window_samples", ri - frame[4]), ri - frame[4])
+        if in_gap or frame[5]:
+            d["gap_spanned"] = True
+        if clamped or frame[6]:
+            d["provider_lost"] = True
         if stack:
             stack[-1][3] += inclusive
     return seen
+
+
+def fold_probe_sums(records: List[Dict], func_data: dict) -> None:
+    """Fold CG_CP_SUM v2 records (one per process, thread and frame) into func_data with the raw energy deltas
+    (incl_uj_raw / excl_uj_raw) and the inclusive wall time; the same shape `_replay_checkpoint_events` fills."""
+    for r in records:
+        d = func_data.setdefault(r["name"], {"inclusive_uj": 0, "exclusive_uj": 0, "time_ns": 0, "calls": 0})
+        d["calls"] += r["calls"]
+        d["inclusive_uj"] += r["incl_uj_raw"]
+        d["exclusive_uj"] += r["excl_uj_raw"]
+        d["time_ns"] += r["incl_wall_ns"]
+        if r.get("gap_spanned_calls"):
+            d["gap_spanned"] = True
 
 
 # --- HW/OS adapter layer (shared interface; new platforms slot in by adding
@@ -685,6 +992,7 @@ def build_meta_block(
     client: Optional[Any] = None,
     timeseries_clock_offset_ns: Optional[int] = None,
     extras: Optional[Dict] = None,
+    schema: str = "run",
 ) -> Dict:
     """Single canonical meta-block builder. Shared by Session._build_report()
     and CLI run_command (and any future language runtime). Adding a meta field
@@ -692,7 +1000,7 @@ def build_meta_block(
     rcfg = _report_config()
     ts_clock = _resolve_timeseries_clock(client) if record_time_series else None
     meta: Dict = {
-        "schema_version": rcfg["schema_version"],
+        "schema_version": schema_version(schema),
         "codegreen_version": _runtime_version(),
         "run_id": run_id,
         "started_at": started_at_iso,
@@ -718,7 +1026,7 @@ def build_meta_block(
         "domain_topology": _domain_topology(domains or {}),
         "timeseries": ({
             "enabled": True,
-            "schema_version": "1",
+            "schema_version": schema_version("timeseries"),
             "sample_keys": ["t_ns", "energy_j", "power_w", "domains"],
             "t_ns_clock": ts_clock["label"],
             "t_ns_clock_source": ts_clock["source"],
@@ -735,25 +1043,80 @@ def build_meta_block(
 
 # --- C++ Backend Interface ---
 
-def _find_nemb_library() -> Optional[str]:
-    """Find the path to the shared NEMB library."""
-    possible_names = ["libcodegreen-nemb.so", "libcodegreen-nemb.dylib", "codegreen-nemb.dll"]
+NEMB_ABI_VERSION = 5  # nemb_abi_version() this runtime and the CLI are written against
+NEMB_LIBRARY_NAMES = ("libcodegreen-nemb.so", "libcodegreen-nemb.dylib", "codegreen-nemb.dll")
 
+
+class NEMBVersionMismatch(RuntimeError):
+    """The loaded libcodegreen-nemb is not the ABI and package version this runtime belongs to."""
+    code = "NEMB_VERSION_MISMATCH"
+
+
+@functools.lru_cache(maxsize=4)
+def _source_digest(root: Path) -> str:
+    import hashlib
+    suffixes = {"include": {".hpp", ".h"}, "src": {".cpp", ".mm", ".c"}}
+    files = sorted(p.relative_to(root).as_posix() for sub, exts in suffixes.items()
+                   for p in (root / sub).rglob("*") if p.is_file() and p.suffix in exts)
+    manifest = "".join(f"{f}:{hashlib.sha256((root / f).read_bytes()).hexdigest()}\n" for f in files)
+    return hashlib.sha256(manifest.encode()).hexdigest()[:12]
+
+
+def nemb_source_build_id() -> Optional[str]:
+    """The digest CMake embeds in nemb_version() after the "+": the first 12 hex digits of the SHA-256 of
+    "<relative path>:<file SHA-256>\\n" over the sorted include/*.hpp, include/*.h, src/*.cpp, src/*.mm and src/*.c files of
+    codegreen/measurement. None unless this runtime sits in a source tree (pyproject.toml next to the package), where a
+    library built from older sources must not load; an installed wheel carries no sources."""
     pkg = _package_file("")
-    search_paths = [pkg / "lib", pkg.parent / "lib", pkg.parent / "build" / "lib"] if pkg else []
-    search_paths += [Path("/usr/local/lib"), Path("/usr/lib")]
-    if os.environ.get("CODEGREEN_LIB_PATH"):
-        search_paths.insert(0, Path(os.environ["CODEGREEN_LIB_PATH"]))
+    root = pkg / "measurement" if pkg else None
+    if root is None or not (pkg.parent / "pyproject.toml").is_file() or not (root / "src").is_dir():
+        return None
+    return _source_digest(root)
 
-    for path in search_paths:
-        if not path.exists():
-            continue
-        for name in possible_names:
-            lib_path = path / name
-            if lib_path.exists():
-                return str(lib_path)
 
-    return None
+def expected_nemb_version() -> str:
+    """nemb_version() a loadable library must report: the package version, plus "+<build id>" in a source tree. Passed to the
+    Java runtime (-Dcodegreen.expected.nemb), whose JNI load path checks it as load_nemb_library does."""
+    build_id = nemb_source_build_id()
+    return _runtime_version() + (f"+{build_id}" if build_id else "")
+
+
+def load_nemb_library() -> Optional[ctypes.CDLL]:
+    """The one NEMB loader of the runtime and the CLI. The library is searched package-relative first (the installed
+    package's lib/, and in a source tree, where pyproject.toml sits next to the package, the repository's lib/ and
+    build/lib/), then in CODEGREEN_LIB_PATH, then in the system paths; the first file found is loaded and must be ABI
+    NEMB_ABI_VERSION, of the runtime's package version and, in a source tree, built from the sources next to it
+    (nemb_source_build_id), from whichever path it came (NEMBVersionMismatch, code NEMB_VERSION_MISMATCH). A
+    CODEGREEN_LIB_PATH shadowed by a package-relative library is warned about. None when no library exists anywhere."""
+    pkg = _package_file("")
+    dirs = [pkg / "lib"] if pkg else []
+    if pkg and (pkg.parent / "pyproject.toml").is_file():
+        dirs += [pkg.parent / "lib", pkg.parent / "build" / "lib"]
+    env = os.environ.get("CODEGREEN_LIB_PATH")
+    if env:
+        dirs.append(Path(env))
+    dirs += [Path("/usr/local/lib"), Path("/usr/lib")]
+    path = next((d / n for d in dirs for n in NEMB_LIBRARY_NAMES if (d / n).is_file()), None)
+    if path is None:
+        return None
+    if env and path.parent != Path(env) and any((Path(env) / n).is_file() for n in NEMB_LIBRARY_NAMES):
+        _warnings.warn(f"codegreen: CODEGREEN_LIB_PATH={env} is shadowed by the package-relative library {path}",
+                       RuntimeWarning, stacklevel=2)
+    lib = ctypes.CDLL(str(path))
+    lib.nemb_abi_version.restype = c_int
+    abi, version = lib.nemb_abi_version(), ""
+    if hasattr(lib, "nemb_version"):
+        lib.nemb_version.restype = c_char_p
+        version = lib.nemb_version().decode()
+    package_version, _, build_id = version.partition("+")
+    expected, source_id = _runtime_version(), nemb_source_build_id()
+    if abi != NEMB_ABI_VERSION or package_version != expected or (source_id is not None and build_id != source_id):
+        raise NEMBVersionMismatch(
+            f"{NEMBVersionMismatch.code}: {path} is ABI {abi}, version {version or 'unknown'}; this runtime needs ABI "
+            f"{NEMB_ABI_VERSION}, version {expected}" + (f"+{source_id}" if source_id else "") +
+            ". Reinstall codegreen or rebuild the library (cmake -S . -B build && cmake --build build --target dev-install)")
+    return lib
+
 
 def _read_nemb_json(call, size: int) -> Optional[str]:
     """Drain a NEMB JSON exporter `call(buf, size) -> int`. The C side returns
@@ -774,8 +1137,8 @@ class NEMBClient:
 
     def __init__(self):
         self.abi = 0
-        lib_path = _find_nemb_library()
-        if not lib_path:
+        lib = load_nemb_library()  # a library of another ABI or version raises NEMBVersionMismatch: never swallowed
+        if lib is None:
             self.lib = None
             return
         # The native library reads both at initialization: the same config file, and the provider selection of
@@ -785,18 +1148,18 @@ class NEMBClient:
         if selection:
             os.environ.setdefault("CODEGREEN_PROVIDERS", selection)
         try:
-            self.lib = ctypes.CDLL(lib_path)
+            self.lib = lib
             self.lib.nemb_initialize.argtypes = []
             self.lib.nemb_initialize.restype = c_int
-            
+
             # Instantaneous reading API
             self.lib.nemb_read_current.argtypes = [ctypes.POINTER(c_double), ctypes.POINTER(c_double)]
             self.lib.nemb_read_current.restype = c_int
-            
+
             # High-accuracy "Signal Generator" API
             self.lib.nemb_mark_checkpoint.argtypes = [c_char_p]
             self.lib.nemb_mark_checkpoint.restype = None
-            
+
             self.lib.nemb_get_checkpoints_json.argtypes = [c_char_p, c_int]
             self.lib.nemb_get_checkpoints_json.restype = c_int
 
@@ -809,25 +1172,15 @@ class NEMBClient:
                 c_char_p, c_int,
             ]
             self.lib.nemb_stop_session_v2.restype = c_int
-            self.lib.nemb_abi_version.argtypes = []
-            self.lib.nemb_abi_version.restype = c_int
             self.abi = self.lib.nemb_abi_version()
-            if self.abi < 2:
-                raise RuntimeError(
-                    "libcodegreen-nemb.so ABI < 2; rebuild required for Session API"
-                )
 
-            # Time-series API (ABI 3+)
-            self._has_timeseries = self.lib.nemb_abi_version() >= 3
-            if self._has_timeseries:
-                self.lib.nemb_get_time_series_json.argtypes = [
-                    c_char_p, c_int, ctypes.c_uint64,
-                ]
-                self.lib.nemb_get_time_series_json.restype = c_int
-                self.lib.nemb_set_buffer_size.argtypes = [c_int]
-                self.lib.nemb_set_buffer_size.restype = c_int
-                self.lib.nemb_set_measurement_interval_ms.argtypes = [c_int]
-                self.lib.nemb_set_measurement_interval_ms.restype = c_int
+            # Time-series API
+            self.lib.nemb_get_time_series_json.argtypes = [c_char_p, c_int, ctypes.c_uint64]
+            self.lib.nemb_get_time_series_json.restype = c_int
+            self.lib.nemb_set_buffer_size.argtypes = [c_int]
+            self.lib.nemb_set_buffer_size.restype = c_int
+            self.lib.nemb_set_measurement_interval_ms.argtypes = [c_int]
+            self.lib.nemb_set_measurement_interval_ms.restype = c_int
 
             if not self.lib.nemb_initialize():
                 self.lib = None
@@ -841,11 +1194,10 @@ class NEMBClient:
 
     def get_final_measurements(self) -> Dict:
         """Correlated checkpoints and sampler statistics from the C++ backend:
-        {"measurements": [...], "sampler": {...}} (ABI 4 contract; sampler None without a library)."""
+        {"measurements": [...], "sampler": {...}, "excluded_domains": [...]} (ABI 5 contract; sampler None without a library;
+        excluded_domains: domains of providers lost in the run, left out of every marker's joules)."""
         if not self.lib:
             return {"measurements": [], "sampler": None}
-        if self.abi < 4:
-            raise RuntimeError(f"libcodegreen-nemb ABI {self.abi} < 4 reports no sampler statistics; rebuild it")
         payload = _read_nemb_json(self.lib.nemb_get_checkpoints_json, 1 << 20)
         return json.loads(payload) if payload else {"measurements": [], "sampler": None}
 
@@ -892,7 +1244,8 @@ except AttributeError:
 
 _output_reported = False
 _throttle_interval_ns = int(os.environ.get("CODEGREEN_CHECKPOINT_THROTTLE_MS", "0")) * 1_000_000
-_last_checkpoint_time: Dict[str, int] = {}
+_last_frame_enter: Dict[str, int] = {}
+_frame_kept: Dict[Tuple[int, str], List[bool]] = {}
 
 def _report_at_exit():
     """Report measurements to stdout in a way that CLI can parse.
@@ -905,15 +1258,13 @@ def _report_at_exit():
     _output_reported = True
 
     client = _get_nemb_client()
-    if client.lib is not None and client.abi < 4:
-        # Loud, not fatal at exit: NEMB's own atexit block still prints and the CLI rejects it as STALE_LIBRARY.
-        if _active_session is None:
-            print(f"CodeGreen: libcodegreen-nemb ABI {client.abi} < 4; checkpoint readback skipped (rebuild the library)",
-                  file=sys.stderr, flush=True)
-        final = {"measurements": [], "sampler": None}
-    else:
-        final = client.get_final_measurements()
+    final = client.get_final_measurements()
     measurements = final["measurements"]
+    probe = final.get("probe")
+    probe = probe if probe and probe["sums"] else None  # an aggregate that no frame entered measured nothing
+    if probe:
+        sums, calibration = split_calibration(probe["sums"], load_config()["instrumentation"]["calibration"])
+        probe = {**probe, "sums": sums, "calibration": calibration}
 
     sess = _active_session
     if sess is not None:
@@ -929,7 +1280,7 @@ def _report_at_exit():
         payload = dict(sess._finalized_report)
         payload["measurements"] = measurements
     else:
-        if not measurements and not os.environ.get("CODEGREEN_EMIT_RESULT"):
+        if not measurements and not probe and not os.environ.get("CODEGREEN_EMIT_RESULT"):
             return  # nothing measured and no launcher waiting for a verdict: stay silent
         try:
             import socket as _sk, uuid as _u
@@ -955,8 +1306,12 @@ def _report_at_exit():
 
     # The verdict from in-process facts; the launcher (CLI) adds only process-level outcomes (exit, timeout, init).
     payload["sampler"] = final["sampler"]
-    marker_v = (measurement_validity(measurements, final["sampler"], {}, _measurement_cfg())
-                if measurements or sess is None else None)
+    payload["excluded_domains"] = final.get("excluded_domains", [])
+    if probe:
+        payload["probe"] = probe
+    marker_v = (measurement_validity(probe["window"] or [] if probe else measurements, final["sampler"], {}, _measurement_cfg(),
+                                     probe["peak_threads"] if probe else 0)
+                if measurements or probe or sess is None else None)
     payload["validity"] = _merge_validity(*[v for v in (payload.get("validity"), marker_v) if v])
     if _SYNC_DEVICE:
         payload["device_sync"] = {"mode": _SYNC_DEVICE, "syncs": _device_syncs}
@@ -1034,21 +1389,83 @@ def measure_checkpoint(checkpoint_id: str, checkpoint_type: str,
                       name: str, line_number: int, context: str):
     """Record a checkpoint marker with ultra-low overhead."""
     _ensure_atexit()
+    if not _calibrated:
+        calibrate_probes()
     client = _get_nemb_client()
     # Signal name contains ID and metadata for later correlation
     signal_name = f"{checkpoint_type}:{name}:{checkpoint_id}"
     client.mark_checkpoint(signal_name)
 
 
+_progress = {"init": False, "path": None, "n": 0, "t0": 0.0, "last": 0.0, "every": 0.0, "cap": 0}
+
+
+def _progress_after_fork() -> None:
+    """A forked child writes its own `<progress file>.<pid>`: its probe count and elapsed time start at the fork, not at the parent's,
+    and its writer lock is fresh (another thread may have held the parent's at the fork)."""
+    global _progress_lock
+    now = time.monotonic()
+    _progress.update(n=0, t0=now, last=now)
+    _progress_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_progress_after_fork)
+
+
+def _progress_init() -> None:
+    """The cap-progress writer of a `codegreen project` probe run: when the launcher exports the progress file
+    (measurement.project.cap.progress_file_env) the checkpoint path counts probes (not the calibration frames) and rewrites
+    {checkpoints, elapsed_s, cap} atomically at most every cap.write_interval_s into `<progress file>.<pid>`, one file per
+    process (written through a hidden temporary beside it, never matching `<progress file>.*`); the launcher sums the files and projects the rate against `cap`
+    (measurement.report.max_checkpoints) after cap.early_check_s."""
+    cfg = load_config()["measurement"]
+    _progress["init"] = True
+    path = os.environ.get(cfg["project"]["cap"]["progress_file_env"])
+    if path:
+        now = time.monotonic()
+        _progress.update(path=path, t0=now, last=now, every=cfg["project"]["cap"]["write_interval_s"], cap=cfg["report"]["max_checkpoints"])
+
+
+_progress_lock = threading.Lock()
+
+
+def _progress_tick(count: bool = True) -> None:
+    """One writer at a time: threads passing the interval check together shared the temporary file, and the second
+    os.replace raised FileNotFoundError out of the probe into the user's thread."""
+    _progress["n"] += count
+    now = time.monotonic()
+    if now - _progress["last"] >= _progress["every"] and _progress_lock.acquire(blocking=False):
+        try:
+            if now - _progress["last"] >= _progress["every"]:
+                _progress["last"] = now
+                target = Path(f"{_progress['path']}.{os.getpid()}")
+                tmp = target.with_name(f".{target.name}.tmp")
+                tmp.write_text(json.dumps({"checkpoints": _progress["n"], "elapsed_s": now - _progress["t0"], "cap": _progress["cap"]}))
+                os.replace(tmp, target)
+        finally:
+            _progress_lock.release()
+
+
 def checkpoint(checkpoint_id: str, name: str, checkpoint_type: str):
     """Mark a checkpoint in the energy measurement stream.
-    Throttling via CODEGREEN_CHECKPOINT_THROTTLE_MS env var (0=disabled)."""
-    if _throttle_interval_ns > 0:
-        now = time.monotonic_ns()
-        last = _last_checkpoint_time.get(checkpoint_id, 0)
-        if now - last < _throttle_interval_ns:
+    CODEGREEN_CHECKPOINT_THROTTLE_MS (0 = off) throttles whole frames: an enter closer than the interval to the last
+    kept enter of the same function is dropped together with its own exit, and a kept enter always keeps its exit."""
+    if _throttle_interval_ns > 0 and checkpoint_type in ("enter", "exit"):
+        stack = _frame_kept.setdefault((threading.get_ident(), name), [])
+        if checkpoint_type == "enter":
+            now = time.monotonic_ns()
+            keep = now - _last_frame_enter.get(name, -_throttle_interval_ns) >= _throttle_interval_ns
+            stack.append(keep)
+            if not keep:
+                return
+            _last_frame_enter[name] = now
+        elif stack and not stack.pop():
             return
-        _last_checkpoint_time[checkpoint_id] = now
+    if not _progress["init"]:
+        _progress_init()
+    if _progress["path"]:
+        _progress_tick(checkpoint_id != _CAL_ID)
     if _SYNC_DEVICE:
         global _device_syncs
         _device_syncs += _DEVICE_SYNCS[_SYNC_DEVICE]()
@@ -1067,65 +1484,96 @@ from contextlib import contextmanager as _contextmanager
 
 _active_session: Optional["Session"] = None
 _session_lock = threading.Lock()
-_PIDFILE = Path(
-    _os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-) / f"codegreen-{_os.getuid() if hasattr(_os, 'getuid') else 0}.pids"
 
 
-def _other_codegreen_pids() -> List[int]:
-    """Return live PIDs of other codegreen processes on this host."""
-    if not _PIDFILE.exists():
-        return []
+def _proc_stat(pid: int) -> Optional[Tuple[int, int]]:
+    """(ppid, start time in clock ticks since boot) of a process from /proc/<pid>/stat fields 4 and 22; None when it is
+    not visible (dead, or in another pid namespace)."""
     try:
-        raw = _PIDFILE.read_text().splitlines()
+        raw = Path(f"/proc/{pid}/stat").read_text()
     except OSError:
-        return []
-    self_pid = _os.getpid()
-    alive = []
-    for line in raw:
-        try:
-            pid = int(line.strip())
-        except ValueError:
+        return None
+    f = raw[raw.rindex(")") + 2:].split()
+    return int(f[1]), int(f[19])
+
+
+def _registry_mechanism(nemb: Dict[str, Any]) -> str:
+    """The mechanism the native registry uses (measurement.nemb.session_registry_mechanism; utils::SessionRegistry):
+    abstract_socket on Linux with /proc/net/unix, else flock, or none."""
+    m = nemb["session_registry_mechanism"]
+    if m == "auto":
+        return "abstract_socket" if sys.platform.startswith("linux") and os.access("/proc/net/unix", os.R_OK) else "flock"
+    return m
+
+
+def _own_run_id() -> str:
+    """This process's run id as the library uses it: CODEGREEN_RUN_ID when set, else the one the loaded library generated in
+    memory (the library never writes the environment); "" before the library initialized."""
+    env = os.environ.get("CODEGREEN_RUN_ID")
+    lib = _nemb_client.lib if _nemb_client is not None else None
+    if env or lib is None or not hasattr(lib, "nemb_run_id"):
+        return env or ""
+    lib.nemb_run_id.restype = c_char_p
+    return lib.nemb_run_id().decode()
+
+
+def live_sessions(include_self: bool = False) -> List[Dict[str, Any]]:
+    """Live NEMB measurement sessions on this host, as the native registry records them (measurement.nemb.
+    session_registry_mechanism: an abstract-namespace unix socket per session on Linux, read from /proc/net/unix, so
+    detection is per network namespace; a held flock lock file per session elsewhere). Each is {pid, name, run_id}.
+    Left out unless include_self: this process, its ancestors (a launcher is not a competing measurement), sessions of
+    this process's run (CODEGREEN_RUN_ID) and records whose pid now has a different start time (pid reuse). Tests and
+    tools that load the machine or the counters call it to refuse heavy work while another measurement is running.
+    Empty when the registry is off, unavailable (Windows) or finds nothing. Read-only: stale flock files are left for
+    the sessions that scan to remove."""
+    nemb = load_config()["measurement"]["nemb"]
+    mech = _registry_mechanism(nemb)
+    records: List[Tuple[int, int, str, str]] = []  # pid, recorded start time (0 unknown), run id, recorded name
+    if mech == "abstract_socket":
+        for line in Path("/proc/net/unix").read_text().splitlines():
+            _, at, path = line.partition("@codegreen-session/")
+            parts = path.split("/")
+            if at and len(parts) == 4 and parts[1].isdigit() and parts[2].isdigit():
+                records.append((int(parts[1]), int(parts[2]), parts[0], ""))
+    elif mech == "flock" and fcntl is not None:
+        for d in dict.fromkeys(os.path.expandvars(nemb[k]) for k in ("session_registry_dir", "session_registry_fallback_dir")):
+            if "$" in d or not os.path.isdir(d):  # an unset ${VAR} stays literal: that directory is unusable
+                continue
+            for name in sorted(os.listdir(d)):
+                if not name.endswith(".lock"):
+                    continue
+                try:
+                    fd = os.open(os.path.join(d, name), os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:  # held: the session is live
+                        lines = os.read(fd, 4096).decode(errors="replace").splitlines() + [""] * 4
+                        if lines[0].isdigit():
+                            records.append((int(lines[0]), int(lines[3]) if lines[3].isdigit() else 0, lines[2], lines[1]))
+                finally:
+                    os.close(fd)
+    skip, run_id = set(), _own_run_id()
+    if not include_self:
+        pid = os.getpid()
+        skip.add(pid)
+        while (st := _proc_stat(pid)) and st[0] > 1 and len(skip) < 64:
+            pid = st[0]
+            skip.add(pid)
+    out = []
+    for pid, start, rid, name in records:
+        seen = _proc_stat(pid)
+        if (pid in skip or (not include_self and run_id and rid == run_id) or (start and seen and seen[1] != start)):
             continue
-        if pid == self_pid:
-            continue
-        try:
-            _os.kill(pid, 0)
-            alive.append(pid)
-        except (ProcessLookupError, PermissionError):
-            pass
-    return alive
-
-
-def _register_pid():
-    try:
-        _PIDFILE.parent.mkdir(parents=True, exist_ok=True)
-        with _PIDFILE.open("a") as f:
-            f.write(f"{_os.getpid()}\n")
-    except OSError:
-        pass
-
-
-def _unregister_pid():
-    if not _PIDFILE.exists():
-        return
-    try:
-        keep = []
-        self_pid = _os.getpid()
-        for line in _PIDFILE.read_text().splitlines():
+        if not name:
             try:
-                pid = int(line.strip())
-            except ValueError:
-                continue
-            if pid == self_pid:
-                continue
-            keep.append(str(pid))
-        if keep:
-            _PIDFILE.write_text("\n".join(keep) + "\n")
-        else:
-            _PIDFILE.unlink()
-    except OSError:
-        pass
+                name = Path(f"/proc/{pid}/comm").read_text().strip()
+            except OSError:
+                pass
+        out.append({"pid": pid, "name": name, "run_id": rid})
+    return out
 
 
 @dataclass
@@ -1151,6 +1599,8 @@ class TaskResult:
     valid: bool = True                                   # False: energy_j/domains are not a measurement
     invalid_reason: Optional[str] = None                 # provider_read_failed | negative_energy
     shared_boundary: bool = False                        # a boundary read while another task was open (task_checks)
+    lost_domains: List[str] = field(default_factory=list)  # domains of a provider that failed at a task boundary: no value, never a zero
+    providers: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # {provider: {energy_j: this task's delta, None when lost, domains}}
 
 
 # Sample size estimate (matches SynchronizedReading on 64-bit) for buffer sizing
@@ -1236,14 +1686,16 @@ class Session:
         name: str = "default",
         output_file: Optional[str] = None,
         output_format: str = "auto",     # "auto" | "json" | "csv" | "none"
-        save_to_file: bool = True,
-        warn_on_concurrent: bool = True,
+        save_to_file: Optional[bool] = None,     # None: write when output_file= or session.output_dir is set
         record_time_series: bool = False,
         buffer_samples: Optional[int] = None,    # advanced: override C++ ring size
         sample_interval_ms: Optional[int] = None,  # advanced: override sampling rate
         sampling_mode: str = "fixed",            # "fixed" | "adaptive" (future)
     ):
         global _active_session
+        out_dir = load_config()["session"]["output_dir"]
+        if save_to_file and output_file is None and out_dir is None:
+            raise ValueError("Session(save_to_file=True) needs output_file= or the config key session.output_dir")
         with _session_lock:
             if _active_session is not None:
                 raise RuntimeError(
@@ -1275,14 +1727,12 @@ class Session:
             self._hostname: str = socket.gethostname()
         except Exception:
             self._hostname = "unknown"
-        self._save_to_file = save_to_file
         # Format resolution: explicit > extension sniff > json default
         fmt = output_format.lower()
-        if fmt == "none":
-            self._save_to_file = False
+        self._save_to_file = save_to_file is not False and fmt != "none" and (output_file is not None or out_dir is not None)
         if output_file is None:
             ext = "json" if fmt in ("auto", "json") else "csv"
-            self._output_file = f"codegreen_{_os.getpid()}.{ext}"
+            self._output_file = str(Path(out_dir or "").expanduser() / f"codegreen_{_os.getpid()}.{ext}")
             self._output_format = "csv" if ext == "csv" else "json"
         else:
             self._output_file = output_file
@@ -1292,15 +1742,6 @@ class Session:
                 )
             else:
                 self._output_format = fmt if fmt in ("json", "csv") else "json"
-        if warn_on_concurrent:
-            others = _other_codegreen_pids()
-            if others:
-                _warnings.warn(
-                    f"codegreen: {len(others)} other codegreen process(es) "
-                    f"active on this host (pids={others}); RAPL is system-wide "
-                    f"so readings may overlap. See docs.",
-                    RuntimeWarning, stacklevel=2,
-                )
         if self._noop:
             _warnings.warn(
                 "codegreen: NEMB library not loaded; Session is a no-op. "
@@ -1322,28 +1763,19 @@ class Session:
         self._low_saturation_streak = 0
         self._buffer_samples = 1000  # NEMB default
         if self._record_ts:
-            has_ts = getattr(self._client, "_has_timeseries", False)
-            if not has_ts:
-                _warnings.warn(
-                    "codegreen: NEMB ABI < 3 — time-series unavailable; "
-                    "rebuild libcodegreen-nemb.so. Continuing without time series.",
-                    RuntimeWarning, stacklevel=2,
-                )
-                self._record_ts = False
-            else:
-                if buffer_samples is not None:
-                    # Power-user override (rarely needed; drain is adaptive).
-                    try:
-                        self._client.lib.nemb_set_buffer_size(int(buffer_samples))
-                        self._buffer_samples = int(buffer_samples)
-                    except Exception:
-                        pass
-                effective_interval = int(sample_interval_ms) if sample_interval_ms is not None \
-                                     else _bundled_sample_interval_ms()
+            if buffer_samples is not None:
+                # Power-user override (rarely needed; drain is adaptive).
                 try:
-                    self._client.lib.nemb_set_measurement_interval_ms(effective_interval)
+                    self._client.lib.nemb_set_buffer_size(int(buffer_samples))
+                    self._buffer_samples = int(buffer_samples)
                 except Exception:
                     pass
+            effective_interval = int(sample_interval_ms) if sample_interval_ms is not None \
+                                 else _bundled_sample_interval_ms()
+            try:
+                self._client.lib.nemb_set_measurement_interval_ms(effective_interval)
+            except Exception:
+                pass
         # Effective sample interval for noise / drop-ratio math.
         self._sample_interval_ms = int(sample_interval_ms) if sample_interval_ms is not None \
                                    else _bundled_sample_interval_ms()
@@ -1359,7 +1791,6 @@ class Session:
         self._t0_mono = time.monotonic()
         self._started_at_iso = _iso_utc_now()
         self._started_at_local_iso = _iso_local_now()
-        _register_pid()
         _ensure_atexit()
         if self._record_ts:
             self._ts_stop.clear()
@@ -1485,8 +1916,13 @@ class Session:
                 ret = self._client.lib.nemb_stop_session_v2(
                     ctypes.c_uint64(sid), byref(e), byref(p), byref(dur), buf, len(buf)
                 )
+            # Stops are serialized here, so the last stopped session is this task: its per-provider deltas
+            providers = (json.loads(_read_nemb_json(self._client.lib.nemb_get_provider_energy_json, 4096) or "{}")
+                         if ret > 0 else {})
         # ret 0: the backend could not read the providers at start or stop, so e/p/dur were never written.
-        domains: Dict[str, float] = json.loads(buf.value.decode("utf-8")) if ret > 0 else {}
+        raw: Dict[str, Optional[float]] = json.loads(buf.value.decode("utf-8")) if ret > 0 else {}
+        lost_domains = sorted(d for d, j in raw.items() if j is None)  # their provider failed at a boundary
+        domains: Dict[str, float] = {d: j for d, j in raw.items() if j is not None}
         invalid_reason = ("provider_read_failed" if ret == 0 else
                           "negative_energy" if e.value < 0 or any(j < 0 for j in domains.values()) else None)
         t_end = time.time()
@@ -1516,6 +1952,7 @@ class Session:
             domains_power_w=domains_power,
             started_at_mono_ns=t_mono_ns, ended_at_mono_ns=t_end_mono_ns,
             timeseries=ts, valid=invalid_reason is None, invalid_reason=invalid_reason, shared_boundary=shared,
+            lost_domains=lost_domains, providers=providers,
         )
         with self._tasks_lock:
             self._tasks.append(result)
@@ -1566,7 +2003,20 @@ class Session:
         wall_d = (time.monotonic() - self._t0_mono) if self._started else 0.0
         depth0 = [t for t in self._tasks if t.depth == 0]
         invalid = [t for t in self._tasks if not t.valid]
-        total_e = sum(t.energy_j for t in depth0 if t.valid)
+        # Totals sum one provider set, as `run` does: a provider lost at a boundary of any valid top-level task is left out of
+        # every task's share (their own energy_j keeps what that task could read), so every task contributes the same domains.
+        counted = [t for t in depth0 if t.valid]
+        lost_providers = {p for t in counted for p, v in t.providers.items() if v["energy_j"] is None}
+        lost_domains = sorted({d for t in self._tasks for d in t.lost_domains} |
+                              {d for t in counted for p in lost_providers for d in t.providers.get(p, {}).get("domains", [])})
+        sampler = None if self._noop else self._client.get_final_measurements()["sampler"]
+        head = default_headline(sampler, _measurement_cfg()) if sampler else None
+        for t in self._tasks:  # energy_j (a task's and the total) sums the headline domains only, as `run` does; every domain stays under `domains`
+            if head is not None and t.providers and t.valid:
+                t.energy_j = sum(v["energy_j"] for p, v in t.providers.items() if v["energy_j"] is not None and head & _provider_domains({"name": p, **v}))
+                t.avg_power_w = t.energy_j / t.duration_s if t.duration_s > 0 else 0.0
+        total_e = sum(sum(v["energy_j"] for p, v in t.providers.items() if p not in lost_providers and (head is None or head & _provider_domains({"name": p, **v}))) if t.providers else t.energy_j
+                      for t in counted)
         task_d = sum(t.duration_s for t in depth0)
         if depth0 and all(t.started_at_mono_ns and t.ended_at_mono_ns for t in depth0):
             ivs = sorted([(t.started_at_mono_ns, t.ended_at_mono_ns) for t in depth0])
@@ -1630,6 +2080,8 @@ class Session:
             if not t.valid:
                 continue
             for d, j in t.domains.items():
+                if d in lost_domains:
+                    continue
                 agg_domain_e[d] = agg_domain_e.get(d, 0.0) + j
                 domain_active_d[d] = domain_active_d.get(d, 0.0) + t.duration_s
         agg_domain_p = {
@@ -1657,6 +2109,7 @@ class Session:
             "n_tasks": len(self._tasks),
             "n_top_level_tasks": len(depth0),
             "invalid_tasks": len(invalid),
+            "lost_domains": lost_domains,
             "domains": agg_domain_e,
             "domains_power_w": agg_domain_p,
             "sample_interval_ms": self._sample_interval_ms if self._record_ts else None,
@@ -1678,13 +2131,18 @@ class Session:
             domains=agg_domain_e,
             record_time_series=self._record_ts,
             extras={"error": report_error} if report_error else None,
+            schema="session",
         )
         r = {c.upper(): f"{sum(t.invalid_reason == c for t in invalid)} task(s) excluded from totals: "
                         f"{sorted({t.name for t in invalid if t.invalid_reason == c})}" for c in sorted({t.invalid_reason for t in invalid})}
         w: Dict[str, str] = {}
-        sampler = None if self._noop else self._client.get_final_measurements()["sampler"]
         if sampler:
             task_checks([t.__dict__ for t in self._tasks], sampler, _measurement_cfg(), r, w)
+        lost_tasks = {t.name: t.lost_domains for t in self._tasks if t.lost_domains}
+        if lost_tasks:  # a provider failed at a task boundary: that task's energy and domains lack it
+            w["PROVIDER_LOST"] = (w.get("PROVIDER_LOST", "") + f" {len(lost_tasks)} task(s) have domains without a value "
+                                  f"(provider failed at a boundary read; not in their energy): "
+                                  f"{ {n: v for n, v in list(lost_tasks.items())[:3]} }").strip()
         for code, text in {**r, **w}.items():  # the verdict `measure` and `run` print, as warnings of the API
             _warnings.warn(f"codegreen: {code}: {text}", RuntimeWarning, stacklevel=4)
         report = {
@@ -1721,7 +2179,6 @@ class Session:
                         RuntimeWarning, stacklevel=2,
                     )
         finally:
-            _unregister_pid()
             with _session_lock:
                 if _active_session is self:
                     _active_session = None

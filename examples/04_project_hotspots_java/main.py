@@ -4,7 +4,7 @@ Demonstrates: source discovery -> per-method instrumentation -> build ->
 measure -> per-function attribution. The Java class has two methods so the
 hotspot list isn't trivially "main()".
 
-Skips cleanly if javac/java are not on PATH (printing SKIP: marker).
+Skips cleanly if javac/java are not on PATH or CODEGREEN_ASYNC_PROFILER is unset (printing SKIP: marker).
 """
 import json
 import os
@@ -42,6 +42,9 @@ def _extract_trailing_json(text: str) -> dict:
 def main() -> int:
     if not (shutil.which("javac") and shutil.which("java")):
         print("SKIP: javac/java not on PATH; install a JDK to run this example")
+        return 0
+    if not os.environ.get("CODEGREEN_ASYNC_PROFILER"):
+        print("SKIP: the Java sampled pass needs async-profiler; set CODEGREEN_ASYNC_PROFILER to its release directory")
         return 0
     here = Path(__file__).resolve().parent
     work = here / ".work"

@@ -5,82 +5,76 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstdlib>
-#include <cmath>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
 #endif
 
-// Simple JSON parser (minimal dependency approach)
-#include <sstream>
-#include <unordered_map>
+#include "../../third_party/nlohmann/json.hpp"
 
 namespace codegreen::nemb {
 
 namespace {
-    // Simplified config parsing without recursive JSON structures
-    std::map<std::string, std::string> parse_simple_config(const std::string& content) {
-        std::map<std::string, std::string> config;
-        std::istringstream stream(content);
-        std::string line;
-        
-        while (std::getline(stream, line)) {
-            // Skip comments and empty lines
-            line.erase(0, line.find_first_not_of(" \t"));
-            if (line.empty() || line[0] == '/' || line[0] == '#' || line[0] == '{' || line[0] == '}') continue;
-            
-            // Simple key-value parsing
-            size_t colon = line.find(':');
-            if (colon == std::string::npos) continue;
-            
-            std::string key = line.substr(0, colon);
-            std::string value = line.substr(colon + 1);
-            
-            // Clean up key and value
-            key.erase(0, key.find_first_not_of(" \t\""));
-            key.erase(key.find_last_not_of(" \t\",") + 1);
-            value.erase(0, value.find_first_not_of(" \t\""));
-            value.erase(value.find_last_not_of(" \t\",") + 1);
-            
-            config[key] = value;
-        }
-        
-        return config;
-    }
-    
-    std::string expand_path(const std::string& path) {
-        std::string expanded = path;
-        
-        // Expand environment variables
-        size_t pos = 0;
-        while ((pos = expanded.find("${", pos)) != std::string::npos) {
-            size_t end = expanded.find("}", pos);
-            if (end == std::string::npos) break;
-            
-            std::string var_name = expanded.substr(pos + 2, end - pos - 2);
-            const char* env_value = std::getenv(var_name.c_str());
-            
-            std::string replacement;
-            if (env_value) {
-                replacement = env_value;
-            } else if (var_name == "EXECUTABLE_DIR") {
-                // Fallback for executable directory
-                replacement = std::filesystem::current_path().string();
-            } else if (var_name == "USER_HOME") {
-                const char* home = std::getenv("HOME");
-                replacement = home ? home : "/tmp";
-            } else if (var_name == "SYSTEM_TEMP") {
-                replacement = "/tmp";
-            }
-            
-            expanded.replace(pos, end - pos + 1, replacement);
-            pos += replacement.length();
-        }
-        
-        return expanded;
+using json = nlohmann::json;
+
+// The value at a dotted key path, or nullptr when any step is absent.
+const json* at_path(const json& root, std::string path) {
+    std::replace(path.begin(), path.end(), '.', '/');
+    json::json_pointer ptr("/" + path);
+    return root.contains(ptr) ? &root.at(ptr) : nullptr;
+}
+
+// A key missing after the bundled and active configs are merged is an error, as is one of the wrong type; either names it.
+template <class T> void read(const json& root, const std::string& path, T& out) {
+    const json* n = at_path(root, path);
+    if (!n) throw std::invalid_argument("'" + path + "' is missing from the config (the bundled config.json defines it)");
+    bool ok;
+    if constexpr (std::is_same_v<T, bool>) ok = n->is_boolean();
+    else if constexpr (std::is_same_v<T, std::string>) ok = n->is_string();
+    else if constexpr (std::is_same_v<T, uint32_t>) ok = n->is_number_integer() && n->get<int64_t>() >= 0 && n->get<int64_t>() <= 4294967295LL;
+    else ok = n->is_number();
+    if (!ok) throw std::invalid_argument("'" + path + "' has the wrong type or range: " + n->dump());
+    out = n->get<T>();
+}
+
+// Keys of earlier releases that nothing reads any more: a file still carrying one fails loud instead of being silently ignored.
+const std::pair<const char*, const char*> REMOVED_KEYS[] = {
+    {"developer", "removed in 0.6.0, nothing read it; delete it"},
+    {"paths", "removed in 0.6.0, nothing read it; delete it"},
+    {"performance", "removed in 0.6.0, nothing read it; delete it"},
+    {"security", "removed in 0.6.0, nothing read it; delete it"},
+    {"instrumentation.checkpoint_strategy", "removed in 0.6.0, nothing read it; delete it"},
+    {"instrumentation.language_specific", "removed in 0.6.0, nothing read it (language settings live in instrumentation/configs/<language>.json); delete it"},
+    {"instrumentation.track_invocations", "removed in 0.6.0, nothing read it; delete it"},
+    {"instrumentation.track_threads", "removed in 0.6.0, nothing read it; delete it"},
+    {"measurement.nemb.enabled", "removed in 0.6.0, nothing read it; delete it"},
+    {"measurement.nemb.coordinator.cross_validation", "removed in 0.6.0, nothing read it (cross_validation_threshold stays); delete it"},
+    {"measurement.nemb.timing", "removed in 0.6.0, nothing read it; delete it"},
+    {"measurement.nemb.accuracy", "removed in 0.6.0, nothing read it; delete it"},
+    {"measurement.report.run_id_bytes", "removed in 0.6.0, nothing read it; delete it"},
+    {"measurement.report.schema_version", "replaced in 0.6.0 by report.schemas.<kind> (one version per document kind); delete it"},
+    {"measurement.report.validity.min_window_samples", "renamed to min_window_updates in 0.6.0 (it now counts provider updates, default 5); rename it"},
+};
+
+// The merge the Python loader makes (codegreen_runtime._deep_merge): objects merge key by key, any other value, null included, replaces.
+void merge(json& base, const json& over) {
+    for (const auto& [k, v] : over.items()) {
+        if (v.is_object() && base.contains(k) && base[k].is_object()) merge(base[k], v);
+        else base[k] = v;
     }
 }
+
+json parse_file(const std::string& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) throw std::runtime_error("NEMB config: cannot read " + path);
+    try {
+        return json::parse(file);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("NEMB config: cannot parse " + path + ": " + e.what());
+    }
+}
+}  // namespace
 
 static const int library_anchor = 0;  // any address inside this library, for locating it on disk
 
@@ -105,6 +99,10 @@ std::string ConfigLoader::find_config_file() {
         if (!std::filesystem::is_regular_file(env)) throw std::runtime_error(std::string("CODEGREEN_CONFIG: no such file ") + env);
         return env;
     }
+    return find_bundled_config_file();
+}
+
+std::string ConfigLoader::find_bundled_config_file() {
     auto dir = library_dir();
     if (dir.empty()) return "";
     for (const char* rel : {"../config.json", "../codegreen/config.json", "../share/codegreen/config.json"}) {
@@ -114,94 +112,83 @@ std::string ConfigLoader::find_config_file() {
     return "";
 }
 
-// The flat parser cannot see structure; unbalanced braces, brackets or quotes mean a truncated or malformed file.
-static void check_balanced(const std::string& s) {
-    int depth = 0;
-    bool in_str = false;
-    for (size_t i = 0; i < s.size() && depth >= 0; ++i) {
-        char c = s[i];
-        if (in_str) { if (c == '\\') ++i; else if (c == '"') in_str = false; }
-        else if (c == '"') in_str = true;
-        else if (c == '{' || c == '[') ++depth;
-        else if (c == '}' || c == ']') --depth;
-    }
-    if (depth != 0 || in_str) throw std::invalid_argument("unbalanced braces, brackets or quotes");
-}
-
 ConfigLoader::NEMBConfig ConfigLoader::parse_json_config(const std::string& json_content) {
-    NEMBConfig config;
-    check_balanced(json_content);
-    {
-        auto parsed_config = parse_simple_config(json_content);
-
-        auto get_str = [&](const std::string& key, const std::string& def) -> std::string {
-            auto it = parsed_config.find(key);
-            return (it != parsed_config.end() && !it->second.empty()) ? it->second : def;
-        };
-        auto get_double = [&](const std::string& key, double def) -> double {
-            auto it = parsed_config.find(key);
-            if (it == parsed_config.end()) return def;
-            size_t n = 0;
-            double v = 0;
-            try { v = std::stod(it->second, &n); } catch (const std::exception&) { n = 0; }
-            if (n == 0 || n != it->second.size()) throw std::invalid_argument("'" + key + "' is not a number: " + it->second);
-            return v;
-        };
-        auto get_uint = [&](const std::string& key, uint32_t def) -> uint32_t {
-            double v = get_double(key, def);
-            if (v < 0 || v > 4294967295.0 || v != std::floor(v)) throw std::invalid_argument("'" + key + "' is not an unsigned integer");
-            return static_cast<uint32_t>(v);
-        };
-        auto get_bool = [&](const std::string& key, bool def) -> bool {
-            auto it = parsed_config.find(key);
-            if (it == parsed_config.end()) return def;
-            return (it->second == "true" || it->second == "1");
-        };
-
-        // A key missing from the file keeps the NEMBConfig member default; those defaults equal the bundled config.json.
-        auto& a = config.accuracy;
-        auto& t = config.timing;
-        auto& c = config.coordinator;
-        a.target_uncertainty_percent = get_double("target_uncertainty_percent", a.target_uncertainty_percent);
-        a.measurement_validation = get_bool("measurement_validation", a.measurement_validation);
-        a.outlier_detection = get_bool("outlier_detection", a.outlier_detection);
-        a.noise_filtering = get_str("noise_filtering", a.noise_filtering);
-        a.statistical_validation = get_bool("statistical_validation", a.statistical_validation);
-        a.confidence_threshold = get_double("confidence_threshold", a.confidence_threshold);
-        t.precision = get_str("precision", t.precision);
-        t.clock_source = get_str("clock_source", t.clock_source);
-        c.measurement_interval_ms = get_uint("measurement_interval_ms", c.measurement_interval_ms);
-        c.cross_validation = get_bool("cross_validation", c.cross_validation);
-        c.cross_validation_threshold = get_double("cross_validation_threshold", c.cross_validation_threshold);
-        c.measurement_buffer_size = get_uint("measurement_buffer_size", c.measurement_buffer_size);
-        config.max_checkpoints = get_uint("max_checkpoints", config.max_checkpoints);
-        config.rapl_superset_zone = get_str("superset_zone", config.rapl_superset_zone);
-        config.rapl_disjoint_subzone = get_str("disjoint_subzone", config.rapl_disjoint_subzone);
-        c.auto_restart_failed_providers = get_bool("auto_restart_failed_providers", c.auto_restart_failed_providers);
-        uint32_t restart_ms = get_uint("provider_restart_interval", static_cast<uint32_t>(c.provider_restart_interval.count() * 1000));
-        c.provider_restart_interval = std::chrono::seconds(restart_ms / 1000);
-        c.max_consecutive_failures = get_uint("max_consecutive_failures", c.max_consecutive_failures);
-        c.real_time_filtering = get_bool("real_time_filtering", c.real_time_filtering);
+    NEMBConfig config{};
+    const json root = json::parse(json_content);
+    std::string stale;  // every removed or renamed key at once, with what to do about it
+    for (const auto& [key, why] : REMOVED_KEYS)
+        if (at_path(root, key)) stale += std::string("\n  '") + key + "': " + why;
+    if (!stale.empty()) throw std::invalid_argument("the config carries keys that were removed or renamed; update it:" + stale);
+    const std::string nemb = "measurement.nemb.", validity = "measurement.report.validity.";
+    auto& c = config.coordinator;
+    read(root, nemb + "coordinator.measurement_interval_ms", c.measurement_interval_ms);
+    read(root, nemb + "coordinator.cross_validation_threshold", c.cross_validation_threshold);
+    read(root, nemb + "coordinator.measurement_buffer_size", c.measurement_buffer_size);
+    read(root, nemb + "coordinator.auto_restart_failed_providers", c.auto_restart_failed_providers);
+    uint32_t restart_ms;
+    read(root, nemb + "coordinator.provider_restart_interval", restart_ms);
+    c.provider_restart_interval = std::chrono::milliseconds(restart_ms);
+    read(root, nemb + "coordinator.max_consecutive_failures", c.max_consecutive_failures);
+    read(root, nemb + "coordinator.real_time_filtering", c.real_time_filtering);
+    const json* cpu = at_path(root, nemb + "coordinator.sampler_cpu");
+    if (!cpu) throw std::invalid_argument("'" + nemb + "coordinator.sampler_cpu' is missing from the config (the bundled config.json defines it)");
+    if (cpu->is_null()) c.sampler_cpu = "off";
+    else if (cpu->is_string() && cpu->get<std::string>() == "auto") c.sampler_cpu = "auto";
+    else if (cpu->is_number_integer() && cpu->get<int64_t>() >= 0) c.sampler_cpu = std::to_string(cpu->get<int64_t>());
+    else throw std::invalid_argument("'" + nemb + "coordinator.sampler_cpu' must be \"auto\", a CPU number or null: " + cpu->dump());
+    read(root, "measurement.report.max_checkpoints", config.max_checkpoints);
+    read(root, nemb + "probe_mode", config.probe_mode);
+    if (config.probe_mode != "aggregate" && config.probe_mode != "events")
+        throw std::invalid_argument("'" + nemb + "probe_mode' must be aggregate or events: " + config.probe_mode);
+    read(root, "instrumentation.probe.slope_updates", config.probe_slope_updates);
+    read(root, "instrumentation.calibration.marker_namespace", config.calibration_namespace);
+    if (const json* ps = at_path(root, nemb + "providers"); ps && ps->is_object())
+        for (const auto& [name, p] : ps->items()) {
+            if (!p.is_object()) throw std::invalid_argument("'" + nemb + "providers." + name + "' must be an object: " + p.dump());
+            bool enabled = true;  // a provider the bundled config does not know is enabled unless it says otherwise
+            if (p.contains("enabled")) read(p, "enabled", enabled);
+            if (!enabled) config.disabled_providers.insert(name);
+        }
+    read(root, nemb + "providers.intel_rapl.superset_zone", config.rapl_superset_zone);
+    read(root, nemb + "providers.intel_rapl.disjoint_subzone", config.rapl_disjoint_subzone);
+    read(root, validity + "gap_threshold_factor", config.gap_threshold_factor);
+    const json* edges = at_path(root, validity + "gap_histogram_edges_factor");
+    if (!edges) throw std::invalid_argument("'" + validity + "gap_histogram_edges_factor' is missing from the config (the bundled config.json defines it)");
+    if (!edges->is_array() || !std::all_of(edges->begin(), edges->end(), [](const json& v) { return v.is_number(); }))
+        throw std::invalid_argument("'" + validity + "gap_histogram_edges_factor' must be an array of numbers");
+    config.gap_edges_factor = edges->get<std::vector<double>>();
+    double prev = config.gap_threshold_factor;
+    if (prev <= 0) throw std::invalid_argument("'" + validity + "gap_threshold_factor' must be positive");
+    for (double edge : config.gap_edges_factor) {
+        if (edge <= prev) throw std::invalid_argument("'" + validity + "gap_histogram_edges_factor' must increase above gap_threshold_factor");
+        prev = edge;
     }
+    read(root, nemb + "session_registry_mechanism", config.session_registry_mechanism);
+    if (config.session_registry_mechanism != "auto" && config.session_registry_mechanism != "flock" && config.session_registry_mechanism != "none")
+        throw std::invalid_argument("'" + nemb + "session_registry_mechanism' must be auto, flock or none: " + config.session_registry_mechanism);
+    read(root, nemb + "session_registry_poll_ms", config.session_registry_poll_ms);
+    if (config.session_registry_poll_ms == 0) throw std::invalid_argument("'" + nemb + "session_registry_poll_ms' must be positive");
+    read(root, nemb + "session_registry_dir", config.session_registry_dir);
+    read(root, nemb + "session_registry_fallback_dir", config.session_registry_fallback_dir);
     return config;
 }
 
 ConfigLoader::NEMBConfig ConfigLoader::load_config(const std::string& config_path) {
-    std::string path = config_path.empty() ? find_config_file() : config_path;
-    if (path.empty())
-        throw std::runtime_error("NEMB config: no config file found; set CODEGREEN_CONFIG or install config.json at "
+    const std::string bundled = find_bundled_config_file();
+    if (bundled.empty())
+        throw std::runtime_error("NEMB config: no bundled config file found; install config.json at "
                                  "<library dir>/../config.json, ../codegreen/config.json or ../share/codegreen/config.json (library dir: " +
                                  library_dir().string() + ")");
-    std::ifstream file(path);
-    if (!file.is_open()) throw std::runtime_error("NEMB config: cannot read " + path);
-    std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::string active = config_path.empty() ? find_config_file() : config_path;
+    json merged = parse_file(bundled);
+    if (!(std::filesystem::exists(active) && std::filesystem::equivalent(active, bundled))) merge(merged, parse_file(active));
     try {
-        NEMBConfig config = parse_json_config(content);
-        config.path = path;
+        NEMBConfig config = parse_json_config(merged.dump());
+        config.path = active;
         return config;
     } catch (const std::exception& e) {
-        throw std::runtime_error("NEMB config: cannot parse " + path + ": " + e.what());
+        throw std::runtime_error("NEMB config: cannot parse " + active + ": " + e.what());
     }
 }
 
-} // namespace codegreen::nemb
+}  // namespace codegreen::nemb

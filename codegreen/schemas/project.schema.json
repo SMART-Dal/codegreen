@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "project.schema.json",
+  "title": "`codegreen project --json` document (schema_version 2); run functions items follow project_function.schema.json. A failure before a report exists is {success: false, error, failure: {code}} only; every fail path under --json prints that",
+  "type": "object",
+  "properties": {
+    "meta": {
+      "type": "object",
+      "properties": {"schema_version": {"const": "2"}, "run_id": {"type": "string"}, "started_at": {"type": "string"}, "ended_at": {"type": "string"}, "duration_total_s": {"type": "number"}, "hostname": {"type": "string"}, "measurement_quality": {"type": "string"}, "domain_support": {"type": "string"}, "timeseries": {"type": "object"}},
+      "required": ["schema_version"]
+    },
+    "success": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": "string"
+    },
+    "failure": {
+      "type": "object",
+      "properties": {"code": {"type": "string"}, "reasons": {"type": "array", "items": {"type": "string"}}},
+      "required": ["code"]
+    },
+    "project": {
+      "type": "string"
+    },
+    "language": {
+      "type": "string"
+    },
+    "source_files": {
+      "type": "integer"
+    },
+    "instrumented_files": {
+      "type": "integer"
+    },
+    "total_points": {
+      "type": "integer"
+    },
+    "skipped_functions": {
+      "type": [
+        "array",
+        "object",
+        "integer"
+      ]
+    },
+    "sync_device": {
+      "type": [
+        "string",
+        "null",
+        "boolean"
+      ]
+    },
+    "attribution_pct": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "attribution_warning": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "validity": {
+      "type": "object"
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "run_idx": {
+            "type": "integer"
+          },
+          "total_energy_j": {
+            "type": "number"
+          },
+          "wall_time_s": {
+            "type": "number"
+          },
+          "avg_power_w": {
+            "type": "number"
+          },
+          "functions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            }
+          },
+          "energy_unit": {
+            "enum": [
+              "dyn_j",
+              "raw_j"
+            ]
+          },
+          "attribution": {
+            "type": "object"
+          },
+          "overhead": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "launcher": {
+            "type": "object"
+          },
+          "probe_run": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "domains_split": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run_idx",
+          "total_energy_j",
+          "functions"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "hotspots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rank": {
+            "type": "integer"
+          },
+          "function": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rank",
+          "function"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "schema_version": {
+      "const": "2"
+    },
+    "basis": {
+      "enum": [
+        "sampled",
+        "probe",
+        "auto"
+      ]
+    }
+  },
+  "required": ["success"],
+  "if": {"properties": {"success": {"const": false}}},
+  "then": {"required": ["error", "failure"]},
+  "else": {"required": ["basis", "hotspots", "language", "project", "runs", "schema_version"]},
+  "additionalProperties": true
+}

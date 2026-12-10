@@ -71,9 +71,9 @@ NVML about every 100 ms. With the default 10 ms sampler:
 
 | Result | Requirement (defaults) | Otherwise |
 |---|---|---|
-| `measure` / `project` root window | at least 2 sampler readings | `TOTAL_BELOW_RESOLUTION` (invalid) |
+| `measure` / `project` root window | at least `min_window_updates` (5) updates of the slowest provider in the total (or sampler intervals, whichever is longer) | `TOTAL_BELOW_RESOLUTION` (invalid) |
 | Per-function `measured` | mean call at least 10 resolutions, and at least 10 readings in every call | `aggregate_only` (summed time at least 10 resolutions) or `below_resolution` |
-| `run` | mean run at least 10 update intervals of the finest selected provider | `RUN_BELOW_RESOLUTION` (invalid) |
+| `run` | mean run at least 10 update intervals of every headline provider (a GPU only with evidence of use or selected with `--sensors`) | `RUN_BELOW_RESOLUTION` (invalid) |
 | `Session` task | at least 10 resolutions | warning `TASK_BELOW_RESOLUTION` |
 
 Including a GPU provider widens the per-function resolution to its update

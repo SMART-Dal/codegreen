@@ -19,7 +19,7 @@ The instrumentation system transforms source code by inserting checkpoint marker
 **Key Characteristics:**
 - Language-agnostic design using tree-sitter for AST parsing
 - Configuration-driven behavior via JSON files
-- Community-maintained queries from nvim-treesitter
+- Purpose-built queries from each language config's `custom_queries` (one deterministic source)
 - Automatic fallback to regex analysis when tree-sitter unavailable
 - Support for Python, C, C++, Java, JavaScript
 
@@ -50,19 +50,19 @@ The instrumentation system transforms source code by inserting checkpoint marker
         ┌───────────────────────┼───────────────────────┐
         ▼                       ▼                       ▼
 ┌───────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│ExternalQuery  │     │LanguageConfig   │     │  ASTProcessor   │
-│    Loader     │     │    Manager      │     │   ASTRewriter   │
-│(nvim-treesitter)│   │ (JSON configs)  │     │(Code Transform) │
-└───────────────┘     └─────────────────┘     └─────────────────┘
-        │                     │                       │
-        ▼                     ▼                       ▼
-┌───────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│third_party/   │     │configs/         │     │tree-sitter      │
-│nvim-treesitter│     │  python.json    │     │language-pack    │
-│  /queries/    │     │  cpp.json       │     │(AST parsing)    │
-└───────────────┘     │  java.json      │     └─────────────────┘
-                      │  c.json         │
-                      └─────────────────┘
+│LanguageConfig │     │  ASTProcessor   │
+│    Manager    │     │   ASTRewriter   │
+│ (JSON configs)│     │(Code Transform) │
+└───────────────┘     └─────────────────┘
+        │                       │
+        ▼                       ▼
+┌───────────────┐     ┌─────────────────┐
+│configs/       │     │tree-sitter      │
+│  python.json  │     │language-pack    │
+│  cpp.json     │     │(AST parsing)    │
+│  java.json    │     └─────────────────┘
+│  c.json       │
+└───────────────┘
 ```
 
 ## Core Components
@@ -80,7 +80,6 @@ class LanguageEngine:
         self._languages: Dict[str, Language] = {}   # tree-sitter languages
         self._queries: Dict[str, Dict[str, Query]] = {}  # compiled queries
         self._config_manager = get_language_config_manager()
-        self._external_query_loader = ExternalQueryLoader()
         self._language_agnostic_generator = LanguageAgnosticInstrumentationGenerator()
 ```
 
@@ -93,33 +92,7 @@ class LanguageEngine:
 | `detect_language(filename)` | Detect language from file extension |
 | `get_supported_languages()` | List all supported language identifiers |
 
-### 2. ExternalQueryLoader
-
-**Location:** `src/instrumentation/language_engine.py:94-268`
-
-Loads tree-sitter queries from nvim-treesitter for comprehensive AST pattern matching.
-
-```python
-class ExternalQueryLoader:
-    def __init__(self, nvim_treesitter_path=None):
-        self.nvim_treesitter_path = nvim_treesitter_path or self._find_nvim_treesitter_path()
-        self.query_cache = {}
-
-        # Maps capture names to instrumentation point types
-        self.CAPTURE_MAP = {
-            'local.definition.function': {'type': 'function_enter', ...},
-            'function': {'type': 'function_enter', ...},
-            'keyword.return': {'type': 'function_exit', ...},
-        }
-```
-
-**Query Loading Process:**
-1. Searches for nvim-treesitter in `third_party/nvim-treesitter`
-2. Loads all `.scm` files from `queries/<language>/`
-3. Combines into single comprehensive query
-4. Falls back to built-in queries if external unavailable
-
-### 3. LanguageAgnosticInstrumentationGenerator
+### 2. LanguageAgnosticInstrumentationGenerator
 
 **Location:** `src/instrumentation/language_engine.py:270-343`
 
@@ -445,7 +418,7 @@ Each language has a JSON configuration file in `src/instrumentation/configs/`.
 - `insertion_queries`: Tree-sitter queries for precise targeting
 
 **query_config:** Maps tree-sitter captures to checkpoint types
-- `capture_mapping`: Maps nvim-treesitter capture names to point types
+- `capture_mapping`: Maps query capture names to point types
 - `deduplication_rules`: Prevents multiple checkpoints at same location
 
 **instrumentation_config:** Code generation templates
@@ -456,21 +429,12 @@ Each language has a JSON configuration file in `src/instrumentation/configs/`.
 
 ### Query Sources
 
-CodeGreen uses tree-sitter queries from two sources:
-
-1. **nvim-treesitter (preferred):** Community-maintained, comprehensive queries
-   - Location: `third_party/nvim-treesitter/queries/<language>/*.scm`
-   - Loaded automatically when available
-   - Contains captures like `@function`, `@local.definition.function`, `@keyword.return`
-
-2. **Built-in fallback:** Minimal queries for basic functionality
-   ```python
-   'functions': '''
-       (function_definition
-         name: (identifier) @function_name
-         body: (block) @function_body) @function_def
-   '''
-   ```
+Instrumentation queries come from one source: the `custom_queries` of each language config. They are compiled once per
+language at engine start and the engine logs one info line per language naming that source. The community
+nvim-treesitter queries (`third_party/nvim-treesitter`, an optional submodule) are not consulted for instrumentation,
+so results do not depend on whether the submodule is checked out. Indentation of inserted probes is explicit too: `instrumentation.indent_queries_path` in `config.json` (null by default, the file's own line-based indentation) names the nvim-treesitter checkout to read `indents.scm` from, and the working directory is never searched. C and C++ match every `function_definition` with a
+body and resolve its name through `node_types.declarator` (pointer, reference, array, parenthesized and qualified
+declarators).
 
 ### Query Execution
 
@@ -597,20 +561,14 @@ Create `src/instrumentation/configs/<language>.json`:
 }
 ```
 
-### Step 2: Add nvim-treesitter Queries (Optional)
+### Step 2: Add Queries
 
-If nvim-treesitter has queries for the language, they'll be loaded automatically. Otherwise, add built-in queries:
+Add the language's instrumentation queries to `custom_queries` in its config:
 
-```python
-# In language_engine.py _get_builtin_queries()
-elif language == 'rust':
-    return {
-        'functions': '''
-            (function_item
-              name: (identifier) @function_name
-              body: (block) @function_body) @function_def
-        '''
-    }
+```json
+"custom_queries": {
+  "definitions": "(function_item body: (block)) @function_def"
+}
 ```
 
 ### Step 3: Install tree-sitter Grammar
@@ -657,7 +615,6 @@ logging.getLogger('src.instrumentation.language_engine').setLevel(logging.DEBUG)
 
 - Implementation: `src/instrumentation/`
 - Configs: `src/instrumentation/configs/*.json`
-- nvim-treesitter: `third_party/nvim-treesitter/`
 - tree-sitter docs: https://tree-sitter.github.io/
 - Checkpointing: [checkpointing-architecture.md](checkpointing-architecture.md)
 - NEMB Design: [nemb-design.md](nemb-design.md)

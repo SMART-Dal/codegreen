@@ -1,44 +1,24 @@
 {
-  "paths": {
-    "runtime_modules": {
-      "python": "runtime/codegreen_runtime.py",
-      "base_directory": "${EXECUTABLE_DIR}/runtime"
-    },
-    "temp_directory": {
-      "base": "${SYSTEM_TEMP}",
-      "prefix": "codegreen_",
-      "cleanup_on_exit": true,
-      "max_age_hours": 24
-    },
-    "database": {
-      "default_path": "${USER_HOME}/.codegreen/energy_data.db",
-      "backup_enabled": true,
-      "max_size_mb": 1024
-    },
-    "logs": {
-      "directory": "${USER_HOME}/.codegreen/logs",
-      "level": "INFO",
-      "max_files": 10,
-      "max_size_mb": 50
-    }
-  },
   "measurement": {
     "nemb": {
-      "enabled": true,
       "coordinator": {
         "measurement_interval_ms": 10,
         "measurement_buffer_size": 100000,
         "auto_restart_failed_providers": true,
         "provider_restart_interval": 5000,
-        "cross_validation": true,
         "cross_validation_threshold": 0.05,
         "max_consecutive_failures": 5,
-        "real_time_filtering": false
+        "real_time_filtering": false,
+        "_sampler_cpu_comment": "CPU the sampler thread is pinned to: \"auto\" = the first CPU in the process's allowed set that is not in CODEGREEN_WORKLOAD_CPUS (taskset syntax \"0-3,8\", exported by the launcher for --cores; unset = no pinning), an integer CPU number, or null for no pinning. A mask with no free CPU, or a number outside the allowed set, leaves the sampler unpinned and warns SAMPLER_SHARES_WORKLOAD_CPUS (never fatal); a malformed value fails the start. The CLI launcher applies the same rule to pin a workload to its CPUs plus this one. Linux only.",
+        "sampler_cpu": "auto"
       },
-      "timing": {
-        "precision": "high",
-        "clock_source": "auto"
-      },
+      "_probe_mode_comment": "How NEMB records the enter/exit markers of instrumented code. aggregate: each thread folds its markers into per-(thread, frame) sums (calls, child calls, wall and thread CPU time, W_E and W_T) with no lock and no marker list, and the result block carries them as CG_CP_SUM v2 records (probe.sums) and the window of the first to the last marker (probe.window); `measurements` is empty and the checkpoint cap does not apply. events: every marker is stored and correlated with the readings after the run (the per-event replay, kept as the reference the aggregate is tested against).",
+      "probe_mode": "aggregate",
+      "_session_registry_comment": "Registry of live measurement sessions on this host (CONCURRENT_MEASUREMENT when another session is live at start: the counters are system-wide). session_registry_mechanism: auto (Linux: one abstract-namespace unix socket per session, named codegreen-session/<run id>/<pid>/<start time>/<n>; it needs no filesystem permissions, the kernel removes it when the process dies, /proc/net/unix lists it to every user, so all users see each other; detection is per network namespace, so containers with their own network namespace do not see each other; macOS and BSD, and Linux without /proc/net/unix: flock) | flock (one lock file per session in session_registry_dir, held with flock; used on macOS and BSD) | none (no registry; the sampler block then reports REGISTRY_UNAVAILABLE). session_registry_dir and session_registry_fallback_dir are read only for flock: the shared directory is used when it exists with mode 01777 owned by root or the current user (created that way when absent; /run is root-owned, so an administrator creates it once with a tmpfiles.d line `d /run/codegreen-sessions 1777 root root -`), else the per-user fallback (mode 0700, ${VAR} expanded, unset = unusable) is used and only the same user's sessions are visible (REGISTRY_PER_USER). Sessions of one run (the same CODEGREEN_RUN_ID: every codegreen invocation generates a fresh one at its entry, replacing an id exported by a harness, and passes it to the processes it launches; a process without one generates its own in memory) and a session's ancestors are not concurrent with it. session_registry_poll_ms is the period of the rescan that also finds sessions that start and end inside this one's window. Not available on Windows.",
+      "session_registry_mechanism": "auto",
+      "session_registry_poll_ms": 1000,
+      "session_registry_dir": "/run/codegreen-sessions",
+      "session_registry_fallback_dir": "${XDG_RUNTIME_DIR}/codegreen-sessions",
       "providers": {
         "intel_rapl": {
           "enabled": true,
@@ -49,20 +29,10 @@
         "amd_rapl": {"enabled": true},
         "nvidia_gpu": {"enabled": true},
         "amd_gpu": {"enabled": true}
-      },
-      "accuracy": {
-        "target_uncertainty_percent": 1.0,
-        "measurement_validation": true,
-        "outlier_detection": true,
-        "noise_filtering": "adaptive",
-        "statistical_validation": true,
-        "confidence_threshold": 0.95
       }
     },
     "report": {
-      "schema_version": "1",
       "iso_timestamp_format": "rfc3339_utc",
-      "run_id_bytes": 6,
       "max_checkpoints": 2000000,
       "outlier_method": "none",
       "timeseries_clock_override": "",
@@ -74,9 +44,12 @@
         "quality_moderate_below_cv_pct": 10.0
       },
       "validity": {
-        "_comment": "Measurement validity policy (codegreen_runtime.measurement_validity / run_validity). Windows are counted in sampler readings; a resolution is the slowest selected provider's update_interval_ms (a provider fact) or the sampler interval. gap_policy is keyed by sampler.marker_reads: interpolated (NEMB markers interpolate between readings, so a starved sampler is fatal SAMPLER_STARVED) and last_poll (the Java standalone poller's markers read the last polled counter, so a gap is the warning SAMPLER_GAP and widens per-function resolution, while a failed read leaves a stale counter: fatal PROVIDER_READ_FAILED). severity values: fatal or warning. Per-function quality: measured (the mean call spans measured_min_factor resolutions and every call as many sampler readings), aggregate_only (summed time spans aggregate_min_factor resolutions), below_resolution. min_run_updates: a `codegreen run` mean duration below this many resolutions is RUN_BELOW_RESOLUTION. counter_check: a provider with a boundary energy counter and a power integral (NVIDIA) reports both over the same span; they may differ by tolerance (fraction of the integral) plus one update interval of energy per counter read and at the end, beyond which COUNTER_INTEGRAL_DIVERGED has that severity (another reader of the counter or instant power discards counter energy). provider_stall_resolutions: a provider with no successful read, or whose cumulative energy stays unchanged (or unread) for longer than this many of its resolutions, is PROVIDER_STALLED. fail_on_invalid: exit 3 on any fatal reason (measure, run, project).",
-        "min_window_samples": 2,
+        "_comment": "Measurement validity policy (codegreen_runtime.measurement_validity / run_validity). Minimum readings, one rule in two units: a root window (or the whole run, for aggregating runtimes) must span min_window_updates updates of every headline provider, each counted in its own resolution max(sampler interval, update_interval_ms) (TOTAL_BELOW_RESOLUTION); headline providers are those of the headline domains (a command's sensors policy: every domain but a GPU no process of the run used; a Session has no policy and uses the providers whose hardware_type is in headline_hardware_types), and a non-headline provider below the minimum only raises WINDOW_BELOW_PROVIDER_RESOLUTION and is left out of per-function energy and the total, and a `codegreen run` mean duration must span min_run_updates resolutions (RUN_BELOW_RESOLUTION); the run has no reading series, only two boundary reads, so it needs more (min_run_updates >= min_window_updates). A resolution is a provider's update_interval_ms (a provider fact) or the sampler interval, whichever is larger. gap_policy is keyed by sampler.marker_reads: interpolated (NEMB markers interpolate between readings, so a starved sampler is fatal SAMPLER_STARVED) and last_poll (the Java standalone poller's markers read the last polled counter, so a gap is the warning SAMPLER_GAP and widens per-function resolution, while a failed read leaves a stale counter: fatal PROVIDER_READ_FAILED). severity values: fatal or warning. Gaps: a gap between consecutive sampler readings longer than gap_threshold_factor x the sampler interval is counted, binned by gap_histogram_edges_factor (factors of the interval, increasing, above the threshold) and reported in the sampler block (gaps_over_threshold, gap_hist, gap_indices); a function whose window spans such a gap has quality gap_spanned. Per-function quality: measured (the mean call spans measured_min_factor resolutions and every call as many sampler readings), aggregate_only (summed time spans aggregate_min_factor resolutions), below_resolution. min_run_updates: a `codegreen run` mean duration below this many resolutions is RUN_BELOW_RESOLUTION. counter_check: a provider with a boundary energy counter and a power integral (NVIDIA) reports both over the same span; they may differ by tolerance (fraction of the integral) plus one update interval of energy per counter read and at the end, beyond which COUNTER_INTEGRAL_DIVERGED has that severity (another reader of the counter or instant power discards counter energy). provider_stall_resolutions: a provider with no successful read, or whose cumulative energy stays unchanged (or unread) for longer than this many of its resolutions, is PROVIDER_STALLED. fail_on_invalid: exit 3 on any fatal reason (measure, run, project).",
+        "headline_hardware_types": ["cpu"],
+        "min_window_updates": 5,
         "median_gap_factor": 1.5,
+        "gap_threshold_factor": 2.0,
+        "gap_histogram_edges_factor": [4.0, 8.0, 16.0],
         "gap_policy": {
           "interpolated": {"max_gap_factor": 3.0, "severity": "fatal", "failed_read_severity": "warning"},
           "last_poll": {"max_gap_factor": 3.0, "severity": "warning", "failed_read_severity": "fatal"}
@@ -91,8 +64,51 @@
       }
     },
     "run_path": {
-      "_comment": "codegreen run reads energy synchronously at each run boundary; the NEMB background sampler only has to outpace counter wrap there, so it is slowed to sampler_interval_ms to cut its wakeups (kept at the coordinator interval when a selected provider's boundary_source is integrated_power, since its run energy is integrated from the samples).",
-      "sampler_interval_ms": 1000
+      "_comment": "codegreen run reads energy synchronously at each run boundary; the NEMB background sampler only has to outpace counter wrap there, so it is slowed to sampler_interval_ms to cut its wakeups (kept at the coordinator interval when a selected provider's boundary_source is integrated_power, since its run energy is integrated from the samples). Timeouts are seconds, null = none: timeout_s bounds each measured run, unmeasured_timeout_s the validation and warmup runs.",
+      "sampler_interval_ms": 1000,
+      "timeout_s": null,
+      "unmeasured_timeout_s": 300
+    },
+    "measure": {
+      "_comment": "codegreen measure: timeout_s bounds the instrumented run, compile_timeout_s the C/C++/Java compile (seconds, null = none).",
+      "timeout_s": 300,
+      "compile_timeout_s": 120
+    },
+    "project": {
+      "_comment": "codegreen project (seconds, null = none): build_timeout_s bounds the project build, run_timeout_s each measured run; cooldown_s is the pause between repeated runs; console_top_n the hotspot rows printed (JSON lists every function). copy: the project is always instrumented in a copy (workdir_root: parent of the temporary copy, empty = the system temp dir; exclude: names never copied besides the language's build_outputs; min_free_factor: free space required as a multiple of the copied size). selection (--select sampled): functions are instrumented in sampled order until their self shares reach cumulative_share, those below min_self_share never. cap: the instrumented run exports progress_file_env (a file path) and each process of a runtime that counts probes writes {checkpoints, elapsed_s, cap} as JSON to `<that path>.<pid>`, atomically (the watcher sums the files of all processes) and at most every write_interval_s (the Python runtime does; Java and native runtimes do not yet: such a run reports cap_check unavailable); after early_check_s the run is aborted with CHECKPOINT_CAP_PREDICTED when its rate projects beyond the cap. overhead (--overhead-check): runs interleaved plain/probed pairs in ABBA order (plain first in even pairs, probed first in odd ones, so a linear drift over the runs cancels; the first probed run is the probe pass; the plain one in a second copy of the project, built once, beside --workdir when it is given) whose medians are compared, seed and bootstrap the resamples of the pairs' bootstrap interval of ln((1 + measured) / (1 + predicted)); max_overhead_pct raises OVERHEAD_HIGH on the predicted overhead; validate.overhead_log_tol is the one tolerance of the overhead: OVERHEAD_MISPREDICTED when |ln((1 + measured) / (1 + predicted))| exceeds it (the rule of validate's overhead criterion) and OVERHEAD_UNINFORMATIVE when the interval's half-width does; harnesses name fixed-time harnesses whose score replaces CPU time as the work metric (detect: regex on the run command, append: arguments adding the result file, parser: a name of the report parsers).",
+      "build_timeout_s": 600,
+      "run_timeout_s": null,
+      "cooldown_s": 30,
+      "console_top_n": 15,
+      "copy": {"workdir_root": "", "exclude": [".codegreen*"], "min_free_factor": 1.5},
+      "selection": {"min_self_share": 0.01, "cumulative_share": 0.9},
+      "cap": {"early_check_s": 5, "progress_file_env": "CODEGREEN_PROGRESS_FILE", "write_interval_s": 0.5},
+      "overhead": {
+        "runs": 5,
+        "seed": 0,
+        "bootstrap": 1000,
+        "max_overhead_pct": 10.0,
+        "harnesses": {"jmh": {"detect": "org\\.openjdk\\.jmh|\\bjmh\\b|benchmarks\\.jar", "append": "-rf json -rff {file}", "parser": "jmh_json"}}
+      }
+    },
+    "validate": {
+      "_comment": "codegreen measure-workload: seconds added to the requested duration before the workload is stopped.",
+      "workload_margin_s": 30
+    },
+    "java_poller": {
+      "_comment": "The injected Java runtime's RAPL poller (one daemon thread per instrumented JVM, CODEGREEN_RAPL_POLL_MS of configs/java.json) and `calibrate idle`'s java_poller configuration read interval_ms. Measured on an EPYC 9554P: at 2 ms or less the poller kept the package out of deep C-states (about +48 W at idle), at 10 ms its cost is about 2 W; the probe's energy interpolation (measurement.nemb.coordinator.measurement_interval_ms is the same 10 ms) needs no finer counter reads.",
+      "interval_ms": 10
+    },
+    "launcher": {
+      "_comment": "Every workload (run, measure, project, validate) starts in its own session and is stopped as a process group on timeout, on Ctrl-C and (kill_group_after_exit) when background processes outlive it: SIGTERM, then SIGKILL after grace_s (Windows: CTRL_BREAK, then taskkill /T /F). A process that left the group with setsid is killed through the process tree seen before the kill. Failures print the last tail_lines of output and the log path; tail_bytes bounds what a tail-only launch reads back. --cores pins the workload with pin_command (plus the sampler CPU when NEMB lives in it); a command line that pins itself is refused unless it pins to exactly --cores: pin_commands maps each pin command to the flags carrying its CPU list, a command behind a wrapper such as env or sudo is not recognised (the runtime check covers it), shells are the commands whose -c string is searched too. poll_s is the poll period of the per-thread affinity check (AFFINITY_ESCAPED, Cpus_allowed_list of every thread of the process tree) when no other poll period is given. The workload's own NEMB library is only told a sampler CPU (CODEGREEN_SAMPLER_CPU) when its mask includes it: a self-pinning command gets CODEGREEN_SAMPLER_CPU=off.",
+      "grace_s": 5,
+      "tail_lines": 20,
+      "tail_bytes": 65536,
+      "poll_s": 0.1,
+      "kill_group_after_exit": true,
+      "pin_command": ["taskset", "-c", "{cores}"],
+      "pin_commands": {"taskset": ["-c", "--cpu-list"], "numactl": ["-C", "--physcpubind"]},
+      "shells": ["sh", "bash", "dash", "zsh"]
     },
     "toolchain": {
       "_comment": "Compilers for instrumented C/C++ (codegreen measure). Env CC/CXX override c/cpp; names resolve in prefer_dirs before PATH, and the compile runs with the compiler's directory first on PATH so its own ld/as are used.",
@@ -100,8 +116,8 @@
       "cpp": "g++",
       "prefer_dirs": ["/usr/bin"]
     },
-    "_default_sensors_comment": "--sensors and default_sensors names -> NEMB registry providers. A sensor is satisfied by the first of its providers that initializes (CODEGREEN_PROVIDERS alternatives a|b); default_sensors \"all\" sums every provider that initializes, or a list of sensor names selects them strictly. nemb.providers.<name>.enabled false removes a provider from every selection.",
-    "default_sensors": "all",
+    "_default_sensors_comment": "--sensors and default_sensors names -> NEMB registry providers. A sensor is satisfied by the first of its providers that initializes (CODEGREEN_PROVIDERS alternatives a|b). default_sensors \"auto\" measures and reports every provider that initializes, and counts a GPU domain in the headline total only if a process of the run appeared in the NVML process list while the run polled it every gpu_metrics.series_interval_ms (the evidence is reported); \"all\" sums every provider that initializes; a list of sensor names selects them strictly. nemb.providers.<name>.enabled false removes a provider from every selection.",
+    "default_sensors": "auto",
     "sensor_providers": {
       "rapl": ["intel_rapl", "amd_rapl"],
       "amd_cpu": ["amd_rapl"],
@@ -110,45 +126,51 @@
     }
   },
   "instrumentation": {
-    "checkpoint_strategy": "functions",
-    "track_invocations": true,
-    "track_threads": true,
-    "language_specific": {
-      "python": {
-        "instrument_loops": false,
-        "max_recursion_depth": 100
-      },
-      "cpp": {
-        "instrument_loops": false,
-        "track_templates": true
-      },
-      "java": {
-        "instrument_loops": false,
-        "track_lambdas": true
-      }
+    "indent_queries_path": null,
+    "probe": {
+      "_comment": "Energy at a probe's timestamp, for W_E (design: attribution.probe_energy): the cumulative energy of the latest counter advance (Java poller) or sampler reading (NEMB) plus the power over the last slope_updates advances or readings times the time since it, held for at most one mean update period. A counter advance is seen at a poll, so two neighbouring advances can be microseconds apart and their own slope is not power: the slope spans slope_updates of them (the fewer exist early in a run, the fewer are used). cpu_slope_ms, cpu_track_polls: the Java runtime's process CPU clock ticks at 10 ms, so a call window's own process CPU is 0 for almost every call shorter than a tick and its CPU share dc/dC would drop its energy; the poller instead publishes a process CPU rate and a probe reads process CPU as its integral V (held for at most one mean poll period past the last poll), so a window gets dC = rate x dt and each poll interval's energy goes to the windows inside it by their CPU share. The rate is the clock's slope over the last cpu_slope_ms (500 ms keeps a tick within 2 % of one busy core) plus a pull of V into the band [C, C + q) the clock reading C allows (q its step), at the distance out of the band over cpu_track_polls poll periods. The slope alone lags a change in the number of busy threads by half its span (simulated at 10 ms polls and ticks: 4 threads starting from idle for 2 s integrate 6.98 of 8 core-s and their CPU-share weights come out 35 % high); the pull keeps V within a step of the clock (8.00 core-s, weights 1.3 % high) and adds no tick noise inside the band. cpu_track_polls 2: at 1 the pull is dead-beat and a late poll overshoots, the discrete loop stays monotone for poll intervals up to 2 periods and stable up to 4; at 3 the start-up over-weighting grows to 1.8 %. NEMB reads an ns process clock and needs neither.",
+      "slope_updates": 8,
+      "cpu_slope_ms": 500,
+      "cpu_track_polls": 2
+    },
+    "calibration": {
+      "_comment": "Probe-cost calibration every instrumented runtime runs at startup through its real probe path: `pairs` enter/exit pairs of an empty frame and of an empty frame calling one empty child, in `blocks` blocks, the median of the per-block means published in the runtime's meta record as c_self (cost charged to the frame, between its two timestamp reads) and c_child (cost charged to the caller per child call), wall and thread CPU ns. resolution_changes: the process CPU clock's resolution is its smallest step over that many changes while the runtime spins (the clock of a JVM ticks at 10 ms, so a call window shorter than that has no process CPU share). marker_namespace prefixes the frame names of the calibration frames, which no report lists (NEMB aggregates them like any frame, outside the checkpoint cap, and the runtime strips them). enabled false skips the calibration: records carry no calibration and no corrected values or probe_dominated verdicts can be made.",
+      "enabled": true,
+      "pairs": 5000,
+      "blocks": 9,
+      "resolution_changes": 3,
+      "marker_namespace": "codegreen.calibration"
     }
   },
-  "performance": {
-    "string_optimization": {
-      "cache_checkpoint_calls": true,
-      "precompile_templates": true,
-      "max_cache_size": 1000
-    },
-    "database": {
-      "batch_operations": true,
-      "transaction_size": 1000,
-      "connection_pool_size": 5,
-      "prepare_statements": true
-    },
-    "threading": {
-      "max_worker_threads": 4,
-      "measurement_thread_priority": "high"
-    }
+  "permissions": {
+    "_comment": "Counter access. group is the one group `codegreen init-sensors` and install/setup_permissions.sh give read access to the powercap energy counters (every powercap_prefixes zone) through a udev rule; `codegreen doctor` checks membership.",
+    "group": "codegreen",
+    "powercap_prefixes": ["intel-rapl", "amd_rapl"],
+    "powercap_dir": "/sys/class/powercap"
   },
-  "security": {
-    "sql_injection_protection": true,
-    "path_validation": true,
-    "temp_file_permissions": "0600"
+  "session": {
+    "_comment": "codegreen.Session: output_dir is where a session without output_file writes codegreen_<pid>.json; null writes no file (stop() returns the report).",
+    "output_dir": null
+  },
+  "calibration": {
+    "_comment": "codegreen calibrate idle: duration_s of the idle probe (60 s: with block_s 5 it gives 12 batch-mean blocks, above min_blocks 10, the least a variance of the idle power rate supports; shorter probes also inflate the T^2/T_cal term of the noise bound); max_host_busy_cpus is the busiest the host may be during it (CPUs busy by /proc/stat: user+nice+system+irq+softirq+steal), else the calibration is unquiet and unused; max_age_h how old a calibration may be; path the file written. block_s and min_blocks: the long-run variance rate of the summed idle power is Var(block-mean power) * block_s over consecutive block_s blocks (batch means), and a probe with fewer than min_blocks blocks is refused. DYNAMIC_BELOW_NOISE when |dynamic energy| < noise_k * sqrt(variance rate * (T + T^2/T_cal)) of the headline domains, T the run and T_cal the calibration length. The idle power depends on the sampler load, so the document holds one entry per configurations item (interval_source run_path: the interval `run` ends up with, coordinator: the NEMB default; child_sampler: false, true (a second process hosting a NEMB sampler, as the workload of project and measure does) or \"java_poller\" (a JVM running the injected Java runtime's RAPL poller, as the probe pass of Java code does: the entry is keyed by the poller's interval, measurement.java_poller.interval_ms, and the samplers label parent+java_poller, and skipped with a note when javac or java is missing). `calibrate idle --sensors` selects the providers the probe samples; a report matches an entry when the providers of its headline domains were calibrated and a report selects the entry of its own sampler interval and samplers, only under the same governor, turbo and C-state policy. mean_w is the mean of the block means (the one source of the split and the noise test); the probe is refused as nonstationary when its first and second half differ by more than noise_k sigma of the block means, and as inconsistent when the energy/duration mean differs from the block mean beyond noise_k standard errors.",
+    "path": "~/.codegreen/calibration.json",
+    "idle": {"duration_s": 60, "max_host_busy_cpus": 0.5, "max_age_h": 24},
+    "block_s": 5,
+    "min_blocks": 10,
+    "configurations": {
+      "run": {"interval_source": "run_path", "child_sampler": false},
+      "project": {"interval_source": "coordinator", "child_sampler": true},
+      "project_java": {"interval_source": "coordinator", "child_sampler": "java_poller"},
+      "sampled": {"interval_source": "coordinator", "child_sampler": false}
+    },
+    "noise_k": 3.0
+  },
+  "launchers": {
+    "_comment": "Where a workload runs (codegreen project/run --launcher). local: on the host. docker: in `image`, the sampler inside with it and energy measured on the host (RAPL is host-wide); network, user (host = the caller's uid:gid, so files written to mounts stay the caller's), cap_add and security_opt are docker run options (py-spy needs SYS_PTRACE; async-profiler's perf-based events need a relaxed seccomp profile); mounts are `host[:container][:ro|rw]` entries making sampler binaries visible (read-only, the same path by default; another container path is mapped back to the host path), env_pass names environment variables always passed into the container (others only when they differ from the CLI's environment). name_prefix names the containers. Container probes (instrumentation runtimes) are not supported.",
+    "default": "local",
+    "name_prefix": "codegreen",
+    "docker": {"binary": "docker", "image": "", "network": "none", "user": "host", "cap_add": ["SYS_PTRACE"], "security_opt": [], "mounts": [], "env_pass": []}
   },
   "languages": {
     "python": {
@@ -165,8 +187,12 @@
         "rate_hz": 97,
         "record": ["record", "--format", "raw", "--full-filenames"],
         "flags": [],
-        "feature_flags": {"native": ["--native"]},
+        "feature_flags": {"native": ["--native"], "threads": ["--threads"], "subprocesses": ["--subprocesses"]},
         "pass_flags": {"idle": ["--idle"], "gil": ["--gil"]},
+        "sample_features": ["threads", "subprocesses"],
+        "output": "file",
+        "wall_pass": "idle",
+        "wall_run": true,
         "frame_re": "(?P<func>.*) \\((?P<file>[^()]*\\.pyw?):(?P<line>\\d+)\\)",
         "library_re": "(?:site|dist)-packages/|/lib/python\\d+(?:\\.\\d+)*/",
         "irreducible_re": "(?i)blas|lapack|\\bmkl|gemm|_multiarray_umath",
@@ -178,29 +204,48 @@
     },
     "c": {
       "executable": "gcc",
-      "compiler_flags": [
-        "-O0",
-        "-g"
-      ],
+      "compiler_flags": ["-O2"],
       "extensions": [
         ".c",
         ".h"
-      ]
+      ],
+      "line_sampler": {
+        "_comment": "Timed on-CPU stack samples of native code through perf (hw_counters.perf) on CLOCK_MONOTONIC: event sampled every 1e9/rate_hz events (cpu-clock counts ns); flags are added to perf record (e.g. --call-graph dwarf for code built without frame pointers). A native frame names only a function, so frames are matched to the project's functions by name (frame_re: no file, no line). No wall pass: off-CPU time is not sampled, so static energy stays run-level.",
+        "rate_hz": 997,
+        "event": "cpu-clock",
+        "flags": [],
+        "feature_flags": {},
+        "pass_flags": {},
+        "sample_features": [],
+        "wall_pass": null,
+        "wall_run": false,
+        "frame_re": "(?P<file>)(?P<func>[\\w~<>:.]+)(?:\\(.*)?(?P<line>)",
+        "library_re": "(?!)"
+      }
     },
     "cpp": {
       "executable": "g++",
-      "compiler_flags": [
-        "-O0",
-        "-g",
-        "-std=c++17"
-      ],
+      "compiler_flags": ["-O2"],
       "extensions": [
         ".cpp",
         ".cxx",
         ".cc",
         ".hpp",
         ".h"
-      ]
+      ],
+      "line_sampler": {
+        "_comment": "Timed on-CPU stack samples of native code through perf (hw_counters.perf) on CLOCK_MONOTONIC: event sampled every 1e9/rate_hz events (cpu-clock counts ns); flags are added to perf record (e.g. --call-graph dwarf for code built without frame pointers). A native frame names only a function, so frames are matched to the project's functions by name (frame_re: no file, no line). No wall pass: off-CPU time is not sampled, so static energy stays run-level.",
+        "rate_hz": 997,
+        "event": "cpu-clock",
+        "flags": [],
+        "feature_flags": {},
+        "pass_flags": {},
+        "sample_features": [],
+        "wall_pass": null,
+        "wall_run": false,
+        "frame_re": "(?P<file>)(?P<func>[\\w~<>:.]+)(?:\\(.*)?(?P<line>)",
+        "library_re": "(?!)"
+      }
     },
     "java": {
       "executable": "java",
@@ -214,10 +259,36 @@
         "rate_hz": 1003,
         "flags": ["-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints"],
         "feature_flags": {},
-        "pass_flags": {},
+        "pass_flags": {"wall": []},
+        "sample_features": [],
+        "wall_pass": "wall",
+        "wall_run": true,
+        "jfr": "jfr",
+        "pass_events": {"cpu": "cpu", "wall": "wall"},
+        "pass_agent_options": {"wall": ["cstack=fp"]},
+        "jfr_events": {"cpu": "jdk.ExecutionSample", "wall": "profiler.WallClockSample"},
+        "root_thread_re": "main|DestroyJavaVM",
         "library_re": "^(?:java|javax|jdk|sun|com\\.sun)\\.",
         "frame_re": "(?!.*\\.so(?:\\.\\d+)*$)(?P<file>[\\w$/.<>-]+)\\.(?P<func>[\\w$<>-]+)(?::(?P<line>\\d+))?(?:_\\[[jiIk0-9]+\\])?",
         "file_replace": {"/": "."}
+      }
+    },
+    "javascript": {
+      "executable": "node",
+      "extensions": [".js", ".mjs", ".cjs"],
+      "line_sampler": {
+        "_comment": "Timed samples of node's own profiler (NODE_OPTIONS --cpu-prof at rate_hz, CLOCK_MONOTONIC microseconds, one <pid>.<tid> file per thread). V8 samples wall-clock: a sample whose leaf matches idle_re is waiting, so the on-CPU pass drops it and the wall pass (the same recording, wall_run false) keeps it. A function is named by its first line.",
+        "binary": "node",
+        "rate_hz": 997,
+        "flags": [],
+        "feature_flags": {},
+        "pass_flags": {"wall": []},
+        "sample_features": [],
+        "wall_pass": "wall",
+        "wall_run": false,
+        "idle_re": "^\\(idle\\)$",
+        "frame_re": "(?P<func>.*) \\((?P<file>[^()]*\\.[cm]?js):(?P<line>\\d+)\\)",
+        "library_re": "node_modules/|^node:"
       }
     }
   },
@@ -300,13 +371,6 @@
       "efficiency_ratio_max": 1.5
     }
   },
-  "developer": {
-    "debug_mode": false,
-    "verbose_logging": false,
-    "preserve_temp_files": false,
-    "measurement_validation": true,
-    "performance_profiling": false
-  },
   "initialization": {
     "completed": false,
     "timestamp": null,
@@ -319,8 +383,9 @@
     "attribution": {"cache_misses": 10007}
   },
   "gpu_metrics": {
-    "_comment": "codegreen.analysis.gpu_metrics on profiled runs only: series_interval_ms of the device series, ncu replay counters (launch_count kernels), roofline.latency_pct set a priori (a kernel whose DRAM and SM speed-of-light shares both stay under it is latency/launch bound). peaks: per-device datasheet values {device name: {dram_gbps, fp32_tflops, source}}, host data declared in the user config; none ship here.",
+    "_comment": "codegreen.analysis.gpu_metrics on profiled runs only: series_interval_ms of the device series, clock_marker: the record_function slice whose CLOCK_MONOTONIC bracket aligns a Kineto trace's clock, ncu replay counters (launch_count kernels), roofline.latency_pct set a priori (a kernel whose DRAM and SM speed-of-light shares both stay under it is latency/launch bound). peaks: per-device datasheet values {device name: {dram_gbps, fp32_tflops, source}}, host data declared in the user config; none ship here.",
     "series_interval_ms": 50,
+    "clock_marker": "codegreen_clock_sync",
     "ncu": {
       "launch_count": 200,
       "metrics": {
@@ -332,5 +397,78 @@
     },
     "roofline": {"latency_pct": 30.0},
     "peaks": {}
+  },
+  "attribution": {
+    "_comment": "codegreen.analysis.attribution. gpu: trace_env names the environment variable through which the sampled pass hands the workload a file path for a framework profiler trace (attributed per GPU domain by codegreen.analysis.gpu_attribution), framework its GPU_FRAMEWORKS entry. default_basis: 'sampled' reports timed on-CPU stack-sample energy as primary, 'auto' applies basis_rule per function (probe basis only for coarse functions). runtime_thread_pattern (regex, matched at the start of the thread name): JVM GC/JIT/service threads and CodeGreen's own threads, whose energy is reported per thread name and never charged to methods. ci_blocks: contiguous blocks of the run for batch-means ratio confidence intervals of sampled shares (>= 2, exact Student quantile); ci_level their coverage. max_outside_fraction: share of samples falling outside the energy series above which a run is flagged SAMPLES_OUTSIDE_WINDOW. basis_rule: probe basis iff mean call wall >= min_updates_per_call x the provider's update interval AND probe cost / exclusive wall <= max_probe_fraction AND call CPU/wall >= min_cpu_util AND the exclusive pieces between child calls span >= min_excl_segment_updates counter updates AND thread CPU is available AND the probe run has idle power when the report is dynamic (else basis_reason no_probe_idle). min_ratio_ticks: a probe frame whose mean call window spans fewer process-CPU clock steps than this (a JVM ticks at 10 ms) carries probe_quality ratio_quantized, as its per-activation CPU share is then the Java poller's process CPU rate (instrumentation.probe.cpu_slope_ms, cpu_track_polls), not its own. static.root_thread_only: static (idle) energy goes to frames of the root thread, and only when every on-CPU sample came from it.",
+    "default_basis": "sampled",
+    "runtime_thread_pattern": "(GC Thread|G1 |ZGC|Shenandoah|C[12] CompilerThre|VM Thread|VM Periodic|Service Thread|Sweeper thread|Common-Cleaner|Signal Dispatcher|Reference Handler|Finalizer|Attach Listener|Notification Thread|Monitor Deflati|Async-profiler|\\[tid=|codegreen)",
+    "ci_blocks": 10,
+    "ci_level": 0.95,
+    "max_outside_fraction": 0.1,
+    "basis_rule": {"min_updates_per_call": 10, "max_probe_fraction": 0.1, "min_cpu_util": 0.9, "min_excl_segment_updates": 1, "min_ratio_ticks": 10},
+    "static": {"root_thread_only": true},
+    "gpu": {"trace_env": "CODEGREEN_GPU_TRACE", "framework": "torch"}
+  },
+  "validate": {
+    "_comment": "codegreen validate: runs the ground-truth programs shipped as package data (codegreen/validation/programs/<dir>/, copied to a scratch directory per program) through `codegreen project` once per basis (bases: extra project arguments, the report fields holding the basis's share of the run's dynamic energy for a function (first present wins), and skip, the criteria not judged on that basis; bases with identical project_args share one run: the instrumented basis is the probe basis with the overhead check, so its shares are the probe pass's and `overhead` is judged on it only) and compares the reports with the truth. truth: nominal CPU-time share per function (a serial program's nominal truth is its iteration counts: its functions have identical bodies, so work equals iterations; a thread program's truth is the CPU time each thread measured, one JSON line per run of the program appended to the CODEGREEN_VALIDATE_TRUTH file and summed over the runs of the `codegreen project` call, which replaces the nominal values; a run whose line gives a function of positive nominal truth no CPU time (its thread died) makes the basis the FAIL criterion truth instead of being judged) (measured shares are normalised over the truth functions, so start-up and teardown energy outside them does not count against a function, and, in a program with groups, lists of functions, over each group, for phases whose work is not comparable; dyn_sum alone reads the raw shares); kind selects the criteria listed in kinds (shares: |share - truth| <= max_abs_err, UNINFORMATIVE whatever the outcome when shares_z x sd at the truth, sqrt(truth (1 - truth) / n) over the n samples behind the share (a basis's count field, the sampled one's sampled_samples; the sampled basis only), exceeds max_abs_err: too few samples, as the untimed py-spy ones, to confirm or refute the share; kind_shares names the record fields of a kind's share where the basis's do not apply: a GPU program's gpu.*.dyn_self_j, the dynamic joules of the function's kernels summed over every GPU domain present, a function with no kernel entry holding 0; dyn_sum: the functions' shares sum to <= 1 + sum_slack; sleeper: a sleeping function's share <= sleeper_max_share; static_wall: a sleeper's share of the run's static energy within static_wall_tol of its share of the run's wall time; overhead: |ln((1 + measured) / (1 + predicted))| <= overhead_log_tol (0.05, about ln 1.05: at small overheads the log ratio is about measured - predicted, so it keeps the earlier 5-point rule, and at large ones it allows the probed work to be within 5 % of its prediction, where a fixed point tolerance would be too tight; fractions of the uninstrumented work, medians over project.overhead.runs interleaved pairs) when the report carries both, naming the measured basis (overhead.metric) and the clock of the prediction (overhead.predicted_clock); UNINFORMATIVE when the report flags OVERHEAD_UNINFORMATIVE (the bootstrap interval of the log ratio is wider than overhead_log_tol, fields.overhead_flags); energy_shares: the energy programs' functions are also run alone (alone: run commands, measured by `codegreen run` with energy.alone_runs runs, summing the headline CPU domains' dynamic joules) and their share of the summed dynamic energy is the truth, a measured share outside energy.tolerance of that truth is FAIL; one within it is UNINFORMATIVE for a function whose truth differs from its CPU-time share by <= energy.tolerance + the noise, because the share then cannot tell energy from CPU time; the noise is energy.noise_k x share x (1 - share) x the root of the summed squared relative spreads (standard deviation over mean of the runs' energies) of the alone runs). `codegreen validate -o FILE` keeps each program's and basis's project report, stdout, stderr, exit code and truth under <dir of FILE>/runs/<program>/<basis>/ (a temporary directory without -o) and records the paths in the report (programs.<name>.artifacts). A criterion whose report field is missing is UNAVAILABLE and names the field; a `codegreen project` failure whose failure.code is in unavailable_codes (the toolchain is absent: no NEMB library, no sampler, no launcher, a build tool not found) is UNAVAILABLE, any other FAIL; a program is PASS when all its criteria are PASS or UNINFORMATIVE and one is PASS, FAIL when one criterion FAILed, else PARTIAL (UNAVAILABLE when none was judged); the command exits 1 on any FAIL and 2 when no criterion PASSed; a program whose toolchain or hardware is absent is UNAVAILABLE (requires gpu: gpu.detect_cmd must succeed and the program directory must exist). fields: dotted paths (integers index lists, -1 the last) into the project document, function_static_j the key of a function's static energy. {python} in commands is this interpreter. timeout_s bounds each subprocess, one `codegreen project` run (per program and basis) among them: a run that exceeds it, or fails in any other way, is that program and basis's FAIL criterion `project` (the reason names the failure and the artifacts directory) and the validation goes on, so the report is always written; repeat is the project repetitions. args_by_basis: a program whose run_cmd holds `{args}` takes the arguments of args_by_basis[basis], one entry per basis, because one size cannot serve both: the sampled basis needs a run long enough for >= 1000 samples, the instrumented one a run whose probes stay under the checkpoint cap (project.cap, 2M, aborts a Python run projecting beyond it) and whose probed runs (overhead.runs, 5, interleaved pairs, the first probed run being the probe pass, each the plain run times the predicted overhead) fit timeout_s; the serial truth is the iteration counts the program itself writes (a:b 3:1 at any size), so it does not depend on the size. experiments: pass thresholds of the paper experiments of `python -m benchmark.validation.experiments` (overhead and scalability: largest overhead percent; accuracy: largest mean error percent against perf and smallest per-problem Pearson r; crosslang: fewest languages measured; linearity: smallest R squared of energy against problem size).",
+    "max_abs_err": 0.05,
+    "sum_slack": 0.01,
+    "sleeper_max_share": 0.05,
+    "static_wall_tol": 0.05,
+    "overhead_log_tol": 0.05,
+    "shares_z": 3,
+    "energy": {"tolerance": 0.05, "noise_k": 2.0, "alone_runs": 5},
+    "unavailable_codes": ["NEMB_UNAVAILABLE", "LAUNCHER_UNAVAILABLE", "SAMPLER_UNAVAILABLE", "TOOLCHAIN_MISSING"],
+    "repeat": 1,
+    "timeout_s": 3600,
+    "gpu": {"detect_cmd": ["nvidia-smi", "-L"]},
+    "experiments": {"overhead": {"max_overhead_pct": 5.0}, "accuracy": {"max_mean_error_pct": 10.0, "min_pearson_r": 0.9}, "scalability": {"max_overhead_pct": 10.0}, "crosslang": {"min_languages": 2}, "linearity": {"min_r_squared": 0.95}},
+    "kinds": {
+      "serial": ["shares", "overhead"],
+      "threads": ["shares", "dyn_sum"],
+      "idle": ["shares", "sleeper", "static_wall"],
+      "energy": ["energy_shares"],
+      "gpu": ["shares", "sleeper"]
+    },
+    "kind_shares": {"gpu": ["gpu.*.dyn_self_j"]},
+    "bases": {
+      "sampled": {"project_args": [], "shares": ["sampled_self_share"], "count": "sampled_samples", "skip": ["overhead"]},
+      "instrumented": {"project_args": ["--basis", "probe", "--overhead-check"], "shares": ["probe_excl_share_dyn", "probe_excl_share_raw"]}
+    },
+    "fields": {
+      "functions": "runs.-1.functions",
+      "run_static_j": "runs.-1.attribution.run.static_j",
+      "function_static_j": "static_self_j",
+      "overhead_measured": "overhead.measured_fraction",
+      "overhead_predicted": "overhead.predicted_fraction",
+      "overhead_metric": "overhead.metric",
+      "overhead_clock": "overhead.predicted_clock",
+      "overhead_flags": "overhead.flags"
+    },
+    "programs": {
+      "python_serial_coarse": {"language": "python", "kind": "serial", "dir": "python", "run_cmd": "{python} truth.py serial 40000000 100000", "truth": {"a": 0.75, "b": 0.25}, "source_glob": "truth.py", "build_cmd": ""},
+      "python_serial_fine": {"language": "python", "kind": "serial", "dir": "python", "run_cmd": "{python} truth.py serial {args}", "args_by_basis": {"sampled": "64000000 32", "instrumented": "24000000 32"}, "truth": {"a": 0.75, "b": 0.25}, "source_glob": "truth.py", "build_cmd": ""},
+      "python_threads": {"language": "python", "kind": "threads", "dir": "python", "run_cmd": "{python} truth.py threads 40000000 2000", "truth": {"a": 0.75, "b": 0.25, "idle": 0.0, "wait": 0.0}, "source_glob": "truth.py", "build_cmd": ""},
+      "python_idle": {"language": "python", "kind": "idle", "dir": "python", "run_cmd": "{python} truth.py idle 20000000 2000", "truth": {"a": 1.0, "idle": 0.0}, "source_glob": "truth.py", "build_cmd": ""},
+      "python_energy": {"language": "python", "kind": "energy", "dir": "python", "run_cmd": "{python} energy.py both 2 8000 200", "truth": {"vec": 0.0, "mem": 0.0}, "alone": {"vec": "{python} energy.py vec 2 8000 200", "mem": "{python} energy.py mem 2 8000 200"}, "source_glob": "energy.py", "build_cmd": ""},
+      "java_serial_coarse": {"language": "java", "kind": "serial", "dir": "java", "run_cmd": "java -cp . Truth serial 4000000000 10000000", "truth": {"a": 0.75, "b": 0.25}, "source_glob": "Truth.java", "build_cmd": "javac Truth.java"},
+      "java_serial_fine": {"language": "java", "kind": "serial", "dir": "java", "run_cmd": "java -cp . Truth serial {args}", "args_by_basis": {"sampled": "4000000000 16", "instrumented": "400000000 16"}, "truth": {"a": 0.75, "b": 0.25}, "source_glob": "Truth.java", "build_cmd": "javac Truth.java"},
+      "java_threads": {"language": "java", "kind": "threads", "dir": "java", "run_cmd": "java -cp . Truth threads 8000000000 2000", "truth": {"a": 0.75, "b": 0.25, "idle": 0.0, "await": 0.0}, "source_glob": "Truth.java", "build_cmd": "javac Truth.java"},
+      "java_idle": {"language": "java", "kind": "idle", "dir": "java", "run_cmd": "java -cp . Truth idle 2000000000 2000", "truth": {"a": 1.0, "idle": 0.0}, "source_glob": "Truth.java", "build_cmd": "javac Truth.java"},
+      "java_energy": {"language": "java", "kind": "energy", "dir": "java", "run_cmd": "java -cp . Energy both 2 4000000 20000000", "truth": {"vec": 0.0, "mem": 0.0}, "alone": {"vec": "java -cp . Energy vec 2 4000000 20000000", "mem": "java -cp . Energy mem 2 4000000 20000000"}, "source_glob": "Energy.java", "build_cmd": "javac Energy.java"},
+      "gpu": {
+        "_comment": "Ground truth of codegreen/validation/programs/gpu/gpu_kernels.py (needs a CUDA GPU and torch). Each function in truth runs matmuls of one size, truth[f] x unit_reps of them (host_sleep sleeps sleep_s seconds), so kernel busy time and dynamic energy are proportional to work: the truth dynamic share of f is truth[f] / sum of truth over its group. heavy and light run back to back (3:1 work), overlap_a and overlap_b launch in alternating chunks of overlap_chunk kernels on two streams without a sync, so their queues stay full and their kernels overlap for the whole phase (a trace records host stacks of the profiling thread only, so the launches stay on one thread) (equal work, equal busy time). A function with truth 0 launches no kernel and its dynamic share must stay below sleeper_max_share; the dynamic shares of the others must lie within max_abs_err of the truth (normalised within groups: the shares are judged inside each group of groups, because the two phases run different matrix sizes).",
+        "language": "python", "kind": "gpu", "dir": "gpu", "requires": "gpu", "source_glob": "gpu_kernels.py", "build_cmd": "", "run_cmd": "{python} gpu_kernels.py",
+        "truth": {"heavy": 3, "light": 1, "host_sleep": 0, "overlap_a": 1, "overlap_b": 1},
+        "groups": [["heavy", "light"], ["overlap_a", "overlap_b"]],
+        "matrix_n": 4096, "overlap_matrix_n": 2048, "unit_reps": 300, "overlap_unit_reps": 1500, "overlap_chunk": 50, "sleep_s": 1.0
+      }
+    }
+  },
+  "report": {
+    "schemas": {"run": "2", "measure": "2", "project": "2", "timeseries": "2", "calibration": "2", "validate": "2", "cp_sum": "2", "cp_meta": "2", "session": "2", "attribution": "2", "project_function": "2", "static": "2", "gpu_attribution": "2"}
+  },
+  "call_graph": {
+    "confidence": {"resolved": 0.95, "same_scope": 0.90, "name_match": 0.85, "unique_name": 0.75, "ambiguous": 0.5}
   }
 }

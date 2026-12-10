@@ -46,5 +46,5 @@ codegreen measure-workload --duration 3
 pip install -e ".[dev,all]"
 pytest tests --ignore=tests/test_examples.py   # as in CI; energy tests skip without RAPL or NVML
 pytest tests/test_examples.py                  # runs the examples/ scripts
-cd build && make nemb-validation-test && ./bin/nemb-validation-test   # native validation tests
+cmake -S . -B build && cmake --build build --target nemb-validation-test && ctest --test-dir build --output-on-failure   # native tests, fake providers
 ```

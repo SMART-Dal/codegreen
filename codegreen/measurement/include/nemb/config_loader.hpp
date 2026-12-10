@@ -4,6 +4,7 @@
 #include <map>
 #include <vector>
 #include <optional>
+#include <set>
 #include <chrono>
 
 namespace codegreen::nemb {
@@ -11,71 +12,47 @@ namespace codegreen::nemb {
 /**
  * @brief Configuration loader for NEMB settings
  * 
- * Loads configuration from the CodeGreen config file; there is no file-less fallback.
- * Member defaults below apply only to keys missing from that file and equal the bundled config.json.
+ * Loads the nested keys NEMB reads from the CodeGreen config: the bundled config.json next to this library, deep-merged
+ * with the active one ($CODEGREEN_CONFIG) exactly as the Python loader does (a null value overrides). There are no
+ * compiled defaults: a key still missing after the merge throws, naming it.
  */
 class ConfigLoader {
 public:
-    struct AccuracyConfig {
-        double target_uncertainty_percent{1.0};
-        bool measurement_validation{true};
-        bool outlier_detection{true};
-        std::string noise_filtering{"adaptive"};
-        bool statistical_validation{true};
-        double confidence_threshold{0.95};
-        
-        // System noise minimization
-        bool minimize_io_during_measurement{true};
-        bool minimize_system_noise{true};
-        bool memory_prefaulting{true};
-        std::string cpu_affinity{"auto"};
-        bool disable_frequency_scaling{false};
-    };
-    
-    struct TimingConfig {
-        std::string precision{"high"};
-        std::string clock_source{"auto"};
-        std::string sync_method{"tsc"};
-        uint32_t calibration_samples{100};
-    };
-    
-    struct ProviderConfig {
-        bool enabled{true};
-        std::string access_method{"auto"};
-        bool validation_enabled{true};
-        std::map<std::string, std::string> specific_settings;
-    };
-    
     struct CoordinatorConfig {
-        uint32_t measurement_interval_ms{10};
-        bool cross_validation{true};
-        double cross_validation_threshold{0.05};
-        double temporal_alignment_tolerance_ms{0.1};
-        uint32_t measurement_buffer_size{100000};
-        bool auto_restart_failed_providers{true};
-        std::chrono::seconds provider_restart_interval{5};
-        uint32_t max_consecutive_failures{5};
-        bool real_time_filtering{false};  // EMA power reported next to (never instead of) raw power
+        uint32_t measurement_interval_ms;
+        double cross_validation_threshold;
+        uint32_t measurement_buffer_size;
+        bool auto_restart_failed_providers;
+        std::chrono::milliseconds provider_restart_interval;  // config: milliseconds
+        uint32_t max_consecutive_failures;
+        bool real_time_filtering;  // EMA power reported next to (never instead of) raw power
+        std::string sampler_cpu;   // "auto" | "off" | a CPU number (config: "auto", an integer or null)
     };
 
     struct NEMBConfig {
         std::string path;  // file the values came from
-        bool enabled{true};
-        std::string accuracy_mode{"production"};
-        AccuracyConfig accuracy;
-        TimingConfig timing;
         CoordinatorConfig coordinator;
-        std::map<std::string, ProviderConfig> providers;
-        uint32_t max_checkpoints{2000000};  // measurement.report.max_checkpoints; markers beyond it are dropped and counted
-        std::string rapl_superset_zone{".*(psys|platform).*"};  // measurement.nemb.providers.intel_rapl.superset_zone
-        std::string rapl_disjoint_subzone{"dram.*"};           // measurement.nemb.providers.intel_rapl.disjoint_subzone
+        std::set<std::string> disabled_providers;  // measurement.nemb.providers.<name>.enabled == false
+        uint32_t max_checkpoints;  // measurement.report.max_checkpoints; markers beyond it are dropped and counted
+        std::string probe_mode;    // measurement.nemb.probe_mode: aggregate | events
+        uint32_t probe_slope_updates;  // instrumentation.probe.slope_updates
+        std::string calibration_namespace;  // instrumentation.calibration.marker_namespace
+        std::string rapl_superset_zone;     // measurement.nemb.providers.intel_rapl.superset_zone
+        std::string rapl_disjoint_subzone;  // measurement.nemb.providers.intel_rapl.disjoint_subzone
+        double gap_threshold_factor;        // measurement.report.validity.gap_threshold_factor
+        std::vector<double> gap_edges_factor;  // measurement.report.validity.gap_histogram_edges_factor
+        std::string session_registry_mechanism;  // measurement.nemb.session_registry_mechanism: auto | flock | none
+        std::string session_registry_dir;  // measurement.nemb.session_registry_dir (flock mechanism only)
+        std::string session_registry_fallback_dir;
+        uint32_t session_registry_poll_ms;  // measurement.nemb.session_registry_poll_ms: rescan period for sessions that start and end inside this one
     };
-    
+
     /**
-     * @brief Load NEMB configuration from file
-     * @param config_path Path to config file (empty: find_config_file())
+     * @brief Load NEMB configuration: the bundled config merged with the active file
+     * @param config_path Path of the active config file (empty: $CODEGREEN_CONFIG, else the bundled file alone)
      * @return Parsed configuration
-     * @throws std::runtime_error when no file is found, or naming the path when it cannot be read or parsed
+     * @throws std::runtime_error when no bundled file is found, or naming the file when it cannot be read or parsed,
+     *         or a key is missing or of the wrong type after the merge
      */
     static NEMBConfig load_config(const std::string& config_path = "");
     
@@ -86,6 +63,9 @@ public:
      * empty when none exists (load_config then throws).
      */
     static std::string find_config_file();
+
+    /** @brief The bundled config.json next to this library (the search of find_config_file without $CODEGREEN_CONFIG); empty when none exists. */
+    static std::string find_bundled_config_file();
 
 private:
     static NEMBConfig parse_json_config(const std::string& json_content);

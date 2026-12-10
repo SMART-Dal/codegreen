@@ -55,6 +55,9 @@ class LanguageConfig:
     # Project-level configuration (source patterns, build systems, runtime injection)
     project_config: Dict[str, Any] = field(default_factory=dict)
 
+    # How `codegreen measure` launches a program (main-class derivation), read by the CLI
+    launch_config: Dict[str, Any] = field(default_factory=dict)
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'LanguageConfig':
         """Create a LanguageConfig from a dictionary, filtering out comment keys."""

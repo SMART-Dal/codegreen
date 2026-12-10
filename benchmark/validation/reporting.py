@@ -3,7 +3,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List
 
-from validation.experiments import ExperimentResult
+from benchmark.validation.experiments import ExperimentResult
 from benchmark.results import Stats
 
 class LaTeXTableGenerator:

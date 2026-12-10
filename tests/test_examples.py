@@ -70,7 +70,7 @@ def test_example_runs(example_dir: Path) -> None:
         pytest.skip(f"{example_dir.name} requires torch + transformers")
     timeout = PER_EXAMPLE_TIMEOUT_S.get(example_dir.name, DEFAULT_TIMEOUT_S)
     main = example_dir / "main.py"
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items() if k != "CODEGREEN_CONFIG"}  # the runtime exports it once the library loads in this process
     env["PYTHONUNBUFFERED"] = "1"
     p = subprocess.run([sys.executable, str(main)], cwd=str(example_dir),
                        capture_output=True, text=True, timeout=timeout, env=env)

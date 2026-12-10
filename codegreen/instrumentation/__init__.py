@@ -1,9 +1,3 @@
 """
-CodeGreen Core Module
-
-Core functionality for energy measurement and analysis.
+CodeGreen instrumentation: tree-sitter analysis and instrumentation of source code (see language_engine).
 """
-
-from .engine import MeasurementEngine
-
-__all__ = ['MeasurementEngine']

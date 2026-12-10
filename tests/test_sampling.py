@@ -1,6 +1,7 @@
 import pytest
 from pathlib import Path
 
+from codegreen.analysis import sampling
 from codegreen.analysis.sampling import java_agent_command, java_agent_option, jfr_to_collapsed, parse_collapsed
 
 
@@ -115,30 +116,32 @@ def test_method_shares_accept_line_suffixed_frames_and_leave_inlining_unknown(tm
     assert all(v["inlined_pct"] is None for v in m.values())
     assert parse_collapsed([f])["methods"]["org.rb.Util.low"]["inlined_pct"] == 0.0
 
-def test_energy_by_method_splits_each_interval_across_its_samples():
-    from codegreen.analysis.sampling import energy_by_method
-    series = [(0, 0.0), (10, 4.0), (20, 10.0), (30, 10.5)]
-    samples = [(2, ("main", "a")), (5, ("main", "b")),      # interval 1: 4 J over 2 samples
-               (12, ("main", "a")),                          # interval 2: 6 J
-               (40, ("main", "a"))]                          # outside the series
-    r = energy_by_method(samples, series)
-    assert r["energy_j"] == 10.5 and r["unattributed_j"] == 0.5 and r["samples_outside"] == 1
-    assert r["methods"]["a"] == {"self_j": 8.0, "total_j": 8.0}
-    assert r["methods"]["b"]["self_j"] == 2.0 and r["methods"]["main"] == {"self_j": 0.0, "total_j": 10.0}
-    assert sum(m["self_j"] for m in r["methods"].values()) + r["unattributed_j"] == r["energy_j"]
-
-
-def test_energy_by_method_refuses_misaligned_clocks():
-    from codegreen.analysis.sampling import energy_by_method, monotonic_minus_realtime_ns
-    with pytest.raises(ValueError, match="clocks not aligned"):
-        energy_by_method([(10**18, ("m",))], [(0, 0.0), (10, 1.0)])
+def test_monotonic_minus_realtime_is_an_int_ns_offset():
+    from codegreen.analysis.sampling import monotonic_minus_realtime_ns
     assert isinstance(monotonic_minus_realtime_ns(), int)
 
 
-def test_energy_by_method_keeps_a_decreasing_series_signed_and_flags_it_invalid():
-    from codegreen.analysis.sampling import energy_by_method
-    r = energy_by_method([(5, ("m",)), (15, ("m",))], [(0, 2.0), (10, 1.0), (20, 4.0)])
-    assert r["methods"]["m"]["self_j"] == pytest.approx(2.0) and r["energy_j"] == 2.0
-    assert (r["valid"], r["invalid_reason"], r["negative_intervals"]) == (False, "negative_energy", 1)
-    ok = energy_by_method([(5, ("m",))], [(0, 0.0), (10, 1.0)])
-    assert (ok["valid"], ok["invalid_reason"], ok["negative_intervals"]) == (True, None, 0)
+PERF = (
+    "python 100/101 5.000000123:      1000 cpu-clock:\n\t    7f00 f+0x10\n\t    7f01 main+0x4\n\n"
+    "python 100/102 5.5:      1000 cpu-clock:\n\n"
+)
+
+
+def test_perf_samples_carry_monotonic_time_pid_tid_and_root_first_frames():
+    out = sampling.parse_perf_samples(PERF)
+    assert out[0] == (5_000_000_123, 100, 101, "python", 1000, ("main", "f")) and out[1] == (5_500_000_000, 100, 102, "python", 1000, ("[unknown]",))
+    assert sampling.parse_perf_samples("python 1000 cpu-clock:\n\t 1 f+0x1\n")[0][:3] == (None, None, None)
+    assert sampling.parse_perf_script(PERF)[("main", "f")] == 1
+    with pytest.raises(ValueError, match="integer period"):
+        sampling.parse_perf_samples("python garbage\n")
+    assert sampling.perf_record_argv(["a"], "cpu-clock", 5, Path("o"), "perf")[:8] == ["perf", "record", "-e", "cpu-clock", "-c", "5", "-g", "-k"]
+
+
+def test_jfr_frames_and_timed_samples_are_rebased_onto_the_monotonic_clock(tmp_path, monkeypatch):
+    m = lambda cls, name: {"type": {"name": cls}, "name": name}
+    ev = lambda t, name, frames: {"values": {"startTime": t, "sampledThread": {"osThreadId": 9, "javaName": name}, "stackTrace": {"frames": frames}}}
+    leaf_first = [{"method": m("org.x.Busy", "f"), "lineNumber": 4}, {"method": m("libm.so", "sin"), "lineNumber": 0}, {"method": m("org.x.Busy", "main"), "lineNumber": 0}]
+    assert [sampling.jfr_frame(f) for f in leaf_first] == ["org.x.Busy.f:4", "sin", "org.x.Busy.main:0"]
+    monkeypatch.setattr(sampling, "jfr_events", lambda *a: [ev("1970-01-01T00:00:02.500000000Z", "main", leaf_first), ev("1970-01-01T00:00:03Z", "C2 CompilerThread0", [])])
+    samples, roots = sampling.jfr_samples(tmp_path / "55.jfr", "jdk.ExecutionSample", "jfr", 10, 1e6, "main|DestroyJavaVM")
+    assert samples[0] == (2_500_000_010, (55, 9), "main", ("org.x.Busy.main:0", "sin", "org.x.Busy.f:4"), 1e6) and roots == {(55, 9)} and samples[1][0] == 3_000_000_010

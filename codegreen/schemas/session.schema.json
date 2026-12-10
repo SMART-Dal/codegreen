@@ -1,0 +1,208 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "session.schema.json",
+ "title": "codegreen Session report (Session.stop() / output_file); fields beyond these are open",
+ "type": "object",
+ "properties": {
+  "meta": {
+   "type": "object",
+   "properties": {
+    "schema_version": {
+     "const": "2"
+    },
+    "nemb_abi_version": {
+     "type": "integer"
+    },
+    "session_name": {
+     "type": "string"
+    },
+    "domain_topology": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "object",
+      "properties": {
+       "top_level": {
+        "type": "boolean"
+       },
+       "kind": {
+        "type": "string"
+       },
+       "includes": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "top_level",
+       "kind",
+       "includes"
+      ]
+     }
+    }
+   },
+   "required": [
+    "schema_version",
+    "domain_topology"
+   ]
+  },
+  "tasks": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "energy_j": {
+      "type": "number"
+     },
+     "avg_power_w": {
+      "type": "number"
+     },
+     "duration_s": {
+      "type": "number"
+     },
+     "depth": {
+      "type": "integer"
+     },
+     "parent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "domains": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "number"
+      }
+     },
+     "domains_power_w": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "number"
+      }
+     },
+     "valid": {
+      "type": "boolean"
+     },
+     "invalid_reason": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "lost_domains": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "name",
+     "energy_j",
+     "duration_s",
+     "domains",
+     "valid"
+    ]
+   }
+  },
+  "totals": {
+   "type": "object",
+   "properties": {
+    "energy_j": {
+     "type": "number"
+    },
+    "n_tasks": {
+     "type": "integer"
+    },
+    "domains": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "number"
+     }
+    },
+    "lost_domains": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "energy_j",
+    "n_tasks",
+    "domains"
+   ]
+  },
+  "sampler": {
+   "type": ["object", "null"],
+   "properties": {
+    "interval_ms": {
+     "type": "integer"
+    },
+    "providers": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "hardware_type": {
+        "type": "string"
+       },
+       "counter_check": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "name",
+       "hardware_type",
+       "counter_check"
+      ]
+     }
+    }
+   },
+   "required": [
+    "interval_ms",
+    "providers"
+   ]
+  },
+  "validity": {
+   "type": "object",
+   "properties": {
+    "status": {
+     "type": "string"
+    },
+    "reasons": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "warnings": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "status",
+    "reasons",
+    "warnings"
+   ]
+  }
+ },
+ "required": [
+  "meta",
+  "tasks",
+  "totals",
+  "sampler",
+  "validity"
+ ]
+}

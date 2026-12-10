@@ -53,6 +53,48 @@ startup.
 | `provider_restart_interval` | 5000 | Milliseconds between restart attempts (whole seconds are used) |
 | `max_consecutive_failures` | 5 | Failed reads after which a provider is treated as failed (a GPU is then lost and its readings invalid) |
 | `real_time_filtering` | false | Add `power_w_filtered` (an exponential moving average of `power_w`) to time-series samples |
+| `sampler_cpu` | `"auto"` | CPU the sampler thread is pinned to: `"auto"` (the first allowed CPU not in `CODEGREEN_WORKLOAD_CPUS`, a taskset-style list; no pinning when that variable is unset), a CPU number, or `null` (no pinning; `off` is accepted only as the value of `CODEGREEN_SAMPLER_CPU`, which replaces this key for a run). A malformed value fails at start. A number outside the process's allowed set, or `auto` with no allowed CPU outside the workload's, does not fail: the sampler runs unpinned, `sampler.sampler_cpu` is `null` and `sampler.warnings` carries `SAMPLER_SHARES_WORKLOAD_CPUS` (a validity warning). A launcher's `CODEGREEN_WORKLOAD_CPUS` also narrows every other thread of the process (JVM GC and JIT threads, existing pools) to those CPUs less the sampler's, so workload threads do not share the sampler's CPU; threads created later inherit the narrowed mask. CPUs of that list outside the process's allowed set raise `WORKLOAD_CPUS_OUTSIDE_MASK` (and with none inside it nothing is narrowed). At report time each thread's `Cpus_allowed_list` is read: a thread that may still run on the sampler's CPU raises `SAMPLER_SHARES_WORKLOAD_CPUS`; the check is reported as `sampler.sampler_thread_check` (`not_pinned`, `ok`, `shared`, or `unavailable` off Linux) |
+| `session_registry_poll_ms` | 1000 | Period of the rescan of the registry (health thread). A session that started and ended inside this one's window is found by it and kept in `sampler.concurrent_sessions` |
+| `session_registry_mechanism` | `"auto"` | `auto` (an abstract-namespace unix socket per session on Linux, a `flock` lock file elsewhere), `flock`, or `none`; see Concurrent measurements |
+
+Providers are enabled or disabled with `measurement.nemb.providers.<name>.enabled`
+(`false` removes a provider from detection; naming it in `CODEGREEN_PROVIDERS`
+then fails).
+
+A provider whose reads fail `max_consecutive_failures` times mid-run no longer
+invalidates the reading. Its domains read `null`, the totals exclude it, other
+providers keep interpolating their own markers, and the run carries the warning
+`PROVIDER_LOST`. The per-provider fields are `sampler.providers[].lost`,
+`lost_ns` and `domains`.
+
+## Concurrent measurements
+
+Every NEMB session registers itself so that another session can see it.
+On Linux (`session_registry_mechanism` `auto`) the registration is an
+abstract-namespace unix socket named `codegreen-session/<run id>/<pid>/<start time>/<n>`, listed in
+`/proc/net/unix` and removed by the kernel when the process dies, so a killed
+process leaves no entry. The socket namespace is the network namespace:
+detection is per network namespace, and sessions in another one are invisible.
+Everywhere else (macOS, BSD, `session_registry_mechanism: "flock"`) a session holds a `flock`
+lock file in `measurement.nemb.session_registry_dir` (default `/run/codegreen-sessions`),
+accepted only when it has mode 01777 and is owned by root or the current user
+(an administrator can provision it with a `tmpfiles.d` line
+`d /run/codegreen-sessions 1777 root root -`; the process creates it when it may);
+otherwise `session_registry_fallback_dir` (`${XDG_RUNTIME_DIR}/codegreen-sessions`, mode 0700)
+is used and only the same user's sessions are visible. The registry is
+reported as `sampler.registry` (`mechanism`, `shared`, `dir`): not shared
+raises the warning `REGISTRY_PER_USER`, and no working mechanism (or `none`)
+`REGISTRY_UNAVAILABLE`. The directory keys apply to `flock` only.
+
+Another live session, at start or found by the periodic rescan (`session_registry_poll_ms`, so one that began and ended inside this session is kept), is recorded in `sampler.concurrent_sessions`
+and raises the warning `CONCURRENT_MEASUREMENT`, because the counters are
+system-wide. Left out: this process, its ancestors (a launcher such as
+`codegreen run`), sessions of the same run (`CODEGREEN_RUN_ID`: each CLI invocation generates a fresh one, replacing an exported id, and passes it to its children; a process without one generates its own in memory) and records whose pid now has another start time
+(pid reuse). A pid that is not visible in this pid namespace (another
+container) cannot be checked and is kept unchecked. A child forked while a session is
+open closes the inherited registration. `live_sessions()` in
+`codegreen.instrumentation.language_runtimes.python.codegreen_runtime` lists
+the same sessions for tests and tools.
 
 The buffer holds `measurement_buffer_size` x `measurement_interval_ms` of
 readings, 1000 s at the defaults. A longer measured process overwrites the
@@ -73,7 +115,10 @@ interval, whichever is larger; there is no built-in RAPL constant.
 | Key | Default | Description |
 |---|---|---|
 | `fail_on_invalid` | true | Exit 3 on an invalid `measure`, `run` or `project` result; `false` only reports |
-| `min_window_samples` | 2 | Fewest sampler readings the root window must span (`TOTAL_BELOW_RESOLUTION`) |
+| `min_window_updates` | 5 | Fewest updates the root window must span, counted per provider in its own resolution (the larger of the sampler interval and its `update_interval_ms`; native `sampler.providers[].window_updates`). Below it, a headline provider makes the run invalid (`TOTAL_BELOW_RESOLUTION`); a non-headline provider only raises the warning `WINDOW_BELOW_PROVIDER_RESOLUTION` and its domains are left out of per-function energy and the total. The per-run counterpart is `min_run_updates`, which should stay at least this large |
+| `headline_hardware_types` | `["cpu"]` | Provider kinds (`sampler.providers[].hardware_type`) whose domains are the headline set a `Session` is judged on (it has no sensors policy; GPUs are not headline by default). The commands judge the window on their sensors policy instead: every domain except a GPU that no process of the run used. A single function, `window_verdict`, takes the per-provider counts and this domain set |
+| `gap_threshold_factor` | 2.0 | A gap in one provider's valid readings longer than this many of max(sampler interval, that provider's update interval) is counted in `sampler.gaps_over_threshold`; a function whose enter or exit marker interpolates across one gets quality `gap_spanned` (a gap strictly inside the window is harmless, the counter being cumulative) |
+| `gap_histogram_edges_factor` | `[4.0, 8.0, 16.0]` | Upper edges (sampler intervals) of the `sampler.gap_hist` buckets above the threshold; must increase and exceed `gap_threshold_factor` |
 | `median_gap_factor` | 1.5 | Median reading gap, in sampler intervals, above which the sampler is starved |
 | `gap_policy.<marker_reads>.max_gap_factor` | 3.0 | Largest reading gap, in sampler intervals, above which the sampler is starved |
 | `gap_policy.<marker_reads>.severity` | `interpolated`: `fatal`; `last_poll`: `warning` | `fatal` reports `SAMPLER_STARVED`; `warning` reports `SAMPLER_GAP` and widens the per-function resolution to the gap |
@@ -153,6 +198,33 @@ An exporter runs only when named with `--exporter` (or `exporters=` in the
 Python API); its `enabled` key is not read. `exporters.remote_push` is a
 placeholder with no implementation.
 
+## Attribution and validation
+
+Keys under `attribution` (see [Attribution Model](attribution-model.md)) and `validate` (see [Validation](validation.md)).
+
+| Key | Default | Description |
+|---|---|---|
+| `attribution.default_basis` | `sampled` | Primary basis of per-function energy: `sampled`, or `auto` (probe basis for functions passing `basis_rule`) |
+| `attribution.basis_rule.min_updates_per_call` / `.min_excl_segment_updates` / `.max_probe_fraction` / `.min_cpu_util` | 10 / 1 / 0.1 / 0.9 | Conditions for the probe basis to be primary |
+| `attribution.ci_blocks` / `.ci_level` | 10 / 0.95 | Batch-means confidence interval of sampled shares |
+| `attribution.max_outside_fraction` | 0.1 | Share of samples outside the energy series above which `SAMPLES_OUTSIDE_WINDOW` is flagged |
+| `attribution.runtime_thread_pattern` | regex | JVM and CodeGreen threads reported per thread name, never charged to methods |
+| `attribution.static.root_thread_only` | true | Per-function static energy only when every on-CPU sample came from the root thread |
+| `validate.max_abs_err` / `.sum_slack` / `.sleeper_max_share` / `.static_wall_tol` | 0.05 / 0.01 / 0.05 / 0.05 | Tolerances of the `shares`, `dyn_sum`, `sleeper` and `static_wall` checks |
+| `validate.overhead_log_tol` | 0.10 | `overhead` check: measured and predicted overhead agree when `abs(ln((1 + measured) / (1 + predicted))) <= overhead_log_tol`; also the largest half-width of the bootstrap interval of that ratio before `OVERHEAD_UNINFORMATIVE` |
+| `validate.shares_z` | 3 | `shares` check: `UNINFORMATIVE` when a share outside `max_abs_err` has `shares_z x sqrt(p (1 - p) / n)` above `max_abs_err` (`n` the samples behind it, `validate.bases.<basis>.count`) |
+| `validate.kind_shares.<kind>` | `{"gpu": ["gpu.*.dyn_self_j"]}` | Record fields of a program kind's share where the basis's do not apply; `*` sums over every key (every GPU domain present) |
+| `measurement.java_poller.interval_ms` | 10 | Interval of the injected Java runtime's RAPL poller and of the `calibrate idle` java_poller configuration. At 2 ms or less the poller kept an EPYC package out of deep C-states (about +48 W at idle); at 10 ms it costs about 2 W |
+| `measurement.project.overhead.runs` / `.seed` / `.bootstrap` | 5 / 0 / 1000 | `--overhead-check`: interleaved plain and probed pairs, the seed and the resamples of the bootstrap interval of `ln((1 + measured) / (1 + predicted))` of the medians |
+| `validate.energy.tolerance` / `.noise` / `.alone_runs` | 0.05 / 0.03 / 5 | Energy programs: tolerance, noise margin of the `UNINFORMATIVE` rule and `run` repetitions of each function alone |
+| `validate.repeat` / `.timeout_s` | 1 / 3600 | `project` repetitions per program and the bound on each subprocess and on each `project` run (a timeout is that program and basis's FAIL `project` criterion; the report is still written) |
+| `validate.bases.<basis>.{project_args,shares}` | sampled, instrumented | Extra `project` arguments and the report fields holding the basis's share (first present wins) |
+| `validate.fields.*` | dotted paths | Where the checks read the project report (functions, run static energy, function static key, overhead) |
+| `validate.kinds.<kind>` | lists of checks | Checks applied to a program kind |
+| `validate.programs.<name>` | see config.json | `language`, `kind`, `dir` (under `codegreen/validation/programs/`), `source_glob`, `build_cmd`, `run_cmd`, nominal `truth`, `alone` commands, `requires` |
+| `validate.gpu.detect_cmd` | `["nvidia-smi", "-L"]` | A program with `requires: gpu` is `UNAVAILABLE` unless this succeeds |
+| `validate.experiments.<name>` | see config.json | Pass thresholds of the paper experiments |
+
 ## Profiling metrics
 
 Read by `codegreen.analysis` on profiled runs only, never on measured runs;
@@ -163,6 +235,7 @@ Read by `codegreen.analysis` on profiled runs only, never on measured runs;
 | `hw_counters.perf` | `perf` | `perf` binary for counter runs and event sampling; event names per architecture live in `codegreen/hw_events/*.json` |
 | `hw_counters.attribution.<event>` | `cache_misses`: 10007 | Events sampled with call stacks (one extra unmeasured run each); the value is the events between samples |
 | `gpu_metrics.series_interval_ms` | 50 | Device time-series period |
+| `gpu_metrics.clock_marker` | `codegreen_clock_sync` | `record_function` slice whose CLOCK_MONOTONIC bracket aligns a Kineto trace's clock (`TorchTrace.capture`) |
 | `gpu_metrics.ncu.launch_count` | 200 | Kernels replayed for counters |
 | `gpu_metrics.ncu.metrics` | `dram_pct`, `sm_pct`, `occupancy_pct`, `duration_ns` | Logical name to Nsight Compute metric |
 | `gpu_metrics.roofline.latency_pct` | 30.0 | A kernel whose DRAM and SM shares both stay below it is latency or launch bound |
@@ -174,20 +247,13 @@ Read by `codegreen.analysis` on profiled runs only, never on measured runs;
 | `languages.python.line_sampler.interpreter_re` / `.alloc_*` | | Interpreter word of the workload command, and the tracemalloc allocation run |
 | `languages.java.line_sampler.async_profiler` | `""` | async-profiler release directory (empty: `$CODEGREEN_ASYNC_PROFILER`); `flags` are JVM options loaded with the agent, `file_replace` maps class separators |
 
-## Keys not read in 0.5.0
+## GPU validation program
 
-The bundled file also contains these sections, which no 0.5.0 code reads;
-changing them has no effect: `paths.*`, `instrumentation.*`,
-`languages.<lang>.{executable,compiler,compiler_flags,extensions,runtime_module}`
-(compilers come from `measurement.toolchain`, file extensions from the
-language configs in `codegreen/instrumentation/configs/`), `developer.*`,
-`performance.*`, `security.*`, `measurement.nemb.enabled`,
-`measurement.nemb.timing.*`, `measurement.nemb.accuracy.*`,
-`measurement.nemb.coordinator.cross_validation`,
-`measurement.report.run_id_bytes`, `monitor.annotation.socket_path_default`
-and `monitor.annotation.max_label_chars`. `initialization.*` is written by
-`codegreen init`. The `${USER_HOME}`, `${SYSTEM_TEMP}` and `${EXECUTABLE_DIR}`
-placeholders in the bundled `paths.*` values are not expanded.
+`validate.programs.gpu` is the ground truth of `codegreen/validation/programs/gpu/gpu_kernels.py` (CUDA GPU and torch required):
+`matrix_n`, `overlap_matrix_n`, `unit_reps`, `overlap_unit_reps`, `overlap_chunk` and `sleep_s` size the phases, `truth` gives
+each function's relative work (heavy 3, light 1, overlap_a 1, overlap_b 1), `groups` the functions whose dynamic shares
+are compared inside the group with `truth[f] / sum(truth over the group)` (within `validate.max_abs_err`, 0.05), and a
+function with truth 0 (`host_sleep`) launches no kernel: its dynamic share must stay below `validate.sleeper_max_share`.
 
 ## Upgrading a pre-0.5 config
 

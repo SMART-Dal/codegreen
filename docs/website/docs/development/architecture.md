@@ -17,10 +17,12 @@ Providers: RAPL (powercap, MSR), NVML, ROCm SMI, IOReport, EMI
 
 ## CLI
 
-`codegreen/cli/cli.py` implements every command: `measure`, `analyze`,
+`codegreen/cli/cli.py` holds the Typer app and registers every command: `measure`, `analyze`,
 `run`, `monitor`, `project`, `timeline`, `init`, `config`, `init-sensors`,
-`info`, `capabilities`, `doctor`, `benchmark` and the hidden
-`measure-workload`, `validate` and `validate-accuracy`. The validity rules
+`info`, `capabilities`, `doctor`, `validate`, `benchmark` and the hidden
+`measure-workload`. `run_measure.py`,
+`project.py` and `validate.py` implement them, over `backends.py` (energy
+backends and sensor selection), `launcher.py` and `common.py`. The validity rules
 the CLI applies live in the Python runtime (`codegreen_runtime.py`), so the
 CLI, `Session`, `Monitor` and instrumented programs share one policy.
 
@@ -74,12 +76,13 @@ nothing.
 
 ## Project profiling
 
-`codegreen project` composes the layers with your build: discover sources
-with the language config's patterns, instrument them in place (backing up
-the originals), inject the runtime, run `--build-cmd`, run `--run-cmd`
-`--repeat` times, then restore the sources. Java uses
-`CodeGreenStandaloneRuntime`, which polls the RAPL files from inside the JVM
-and reports per-JVM aggregates; Python and C/C++ use NEMB as `measure` does.
+`codegreen project` composes the layers with your build, in a copy of the project (the original is never written): discover
+sources with the language config's patterns, run `--build-cmd` and `--run-cmd` `--repeat` times under a timed stack sampler
+with one NEMB series (the sampled pass), and attribute each counter interval's energy over the samples in it
+(`codegreen.analysis.attribution`). `--basis probe|auto` and `--overhead-check` add a probe pass: checkpoint calls are inserted
+into the selected functions of the copy, the runtime is injected, the build and run repeat, and each probed process reports
+per-frame aggregates. Java uses `CodeGreenStandaloneRuntime`, which polls the RAPL files from inside the JVM; Python and C/C++
+use NEMB as `measure` does.
 
 ## Visualization and analysis
 

@@ -11,8 +11,12 @@ from benchmark.config import ValidityTolerances
 from benchmark.harness import BenchmarkHarness
 from benchmark.profilers import CodeGreenProfiler, PerfProfiler
 from benchmark.results import StatisticalAnalysis, valid_energies
-from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _measurement_cfg
-from validation.analysis import AccuracyAnalysis
+from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _measurement_cfg, load_config, window_resolution_ns
+from benchmark.validation.analysis import AccuracyAnalysis
+
+def thresholds(name: str) -> Dict[str, Any]:
+    return load_config()["validate"]["experiments"][name]
+
 
 @dataclass
 class ExperimentResult:
@@ -74,13 +78,13 @@ class OverheadExperiment(Experiment):
         max_overhead = max(all_overheads) if all_overheads else 0
         return ExperimentResult(
             name=self.name,
-            passed=max_overhead < 5.0,
+            passed=max_overhead < thresholds(self.name)["max_overhead_pct"],
             metrics={"mean_overhead_percent": mean_overhead, "max_overhead_percent": max_overhead},
             raw_data=raw_data
         )
 
 class AccuracyExperiment(Experiment):
-    """Exp2: Accuracy vs RAPL - target <10% error, r>0.9."""
+    """Exp2: Accuracy vs RAPL - thresholds validate.experiments.accuracy."""
     name = "accuracy"
     description = "Compare CodeGreen measurements against perf RAPL baseline"
 
@@ -127,9 +131,10 @@ class AccuracyExperiment(Experiment):
         errors = [v["error"]["mape"] for v in raw_data.values() if "error" in v]
         mean_error = sum(errors) / len(errors) if errors else 0
         max_error = max(errors) if errors else 0
+        limit = thresholds(self.name)
         return ExperimentResult(
             name=self.name,
-            passed=mean_error < 10.0 and min_r > 0.9,
+            passed=mean_error < limit["max_mean_error_pct"] and min_r > limit["min_pearson_r"],
             metrics={
                 "mean_error_percent": mean_error,
                 "max_error_percent": max_error,
@@ -142,7 +147,7 @@ class AccuracyExperiment(Experiment):
         )
 
 class ScalabilityExperiment(Experiment):
-    """Exp3: Checkpoint overhead at different loads - target <10%."""
+    """Exp3: Checkpoint overhead at different loads - threshold validate.experiments.scalability."""
     name = "scalability"
     description = "Measure overhead scaling with workload size"
 
@@ -168,7 +173,7 @@ class ScalabilityExperiment(Experiment):
                              "overhead_percent": overhead["overhead_percent"]}
         return ExperimentResult(
             name=self.name,
-            passed=all(o[1] < 10.0 for o in overheads),
+            passed=all(o[1] < thresholds(self.name)["max_overhead_pct"] for o in overheads),
             metrics={"overheads_by_size": overheads},
             raw_data=raw_data
         )
@@ -196,7 +201,7 @@ class CrossLanguageExperiment(Experiment):
                 raw_data[lang] = StatisticalAnalysis.summarize(energies)
         return ExperimentResult(
             name=self.name,
-            passed=len(energies_by_lang) >= 2,
+            passed=len(energies_by_lang) >= thresholds(self.name)["min_languages"],
             metrics={"languages_tested": list(energies_by_lang.keys())},
             raw_data=raw_data
         )
@@ -228,7 +233,7 @@ class LinearityExperiment(Experiment):
         ) if len(size_energy_pairs) >= 3 else 0
         return ExperimentResult(
             name=self.name,
-            passed=r_squared > 0.95,
+            passed=r_squared > thresholds(self.name)["min_r_squared"],
             metrics={"r_squared": r_squared, "data_points": len(size_energy_pairs)},
             raw_data=raw_data
         )
@@ -285,11 +290,11 @@ class ValidityExperiment(Experiment):
     def expectation(self, r: Dict[str, Any]) -> tuple:
         """(required reasons, allowed reasons, required warnings) of a measure-mode run."""
         smp, req, opt, warn = r["sampler"], set(), set(), set()
-        k = r["window_s"] * 1e3 / smp["interval_ms"]
-        if k < self.tol.min_window_samples - 1:
+        k, need = r["window_s"] * 1e9 / window_resolution_ns(smp, _VALIDITY_CFG), _VALIDITY_CFG["min_window_updates"]
+        if k < need - 1:
             req.add("TOTAL_BELOW_RESOLUTION")
-        elif k < self.tol.min_window_samples + 1:
-            opt.add("TOTAL_BELOW_RESOLUTION")  # one late reading leaves a window of k intervals spanning k - 1 readings
+        elif k < need + 1:
+            opt.add("TOTAL_BELOW_RESOLUTION")  # one late reading costs a window one provider update
         if smp["dropped_checkpoints"]:
             req.add("CHECKPOINT_CAP")
         if smp["affinity_cpus"] < self.tol.min_affinity_cpus:
@@ -385,6 +390,9 @@ class ValidityExperiment(Experiment):
             "cv_failures": cv_fail, "run_vs_perf": perf_rows, "sampler_starvation": starve, "records": recs})
 
 
+EXPERIMENTS = {c.name: c for c in (OverheadExperiment, AccuracyExperiment, ScalabilityExperiment, CrossLanguageExperiment, LinearityExperiment)}
+
+
 class ExperimentRunner:
     def __init__(self, harness: Optional[BenchmarkHarness] = None):
         self.harness = harness or BenchmarkHarness()
@@ -394,20 +402,14 @@ class ExperimentRunner:
         return experiment.run(self.harness)
 
     def run_all(self) -> Dict[str, ExperimentResult]:
-        experiments = [
-            OverheadExperiment(),
-            AccuracyExperiment(),
-            ScalabilityExperiment(),
-            CrossLanguageExperiment(),
-            LinearityExperiment()
-        ]
-        return {exp.name: self.run_experiment(exp) for exp in experiments}
+        return {name: self.run_experiment(cls()) for name, cls in EXPERIMENTS.items()}
 
 
 if __name__ == "__main__":
     import argparse
     import sys
-    ap = argparse.ArgumentParser(description="CodeGreen measurement-validity suite (portable)")
+    ap = argparse.ArgumentParser(description="CodeGreen validation experiments (default: the portable measurement-validity suite)")
+    ap.add_argument("--experiment", choices=["validity", *EXPERIMENTS], default="validity")
     ap.add_argument("--problems", nargs="+", default=list(ValidityExperiment.problems))
     ap.add_argument("--languages", nargs="+", default=list(ValidityExperiment.languages))
     ap.add_argument("--sizes", nargs="+")
@@ -416,7 +418,8 @@ if __name__ == "__main__":
     a = ap.parse_args()
     harness = BenchmarkHarness(warmup_runs=0)
     try:
-        res = ValidityExperiment(a.problems, a.languages, a.sizes, a.reps).run(harness)
+        res = (ValidityExperiment(a.problems, a.languages, a.sizes, a.reps) if a.experiment == "validity"
+               else EXPERIMENTS[a.experiment](repetitions=a.reps)).run(harness)
     finally:
         harness.cleanup()
     with open(a.out, "w") as f:

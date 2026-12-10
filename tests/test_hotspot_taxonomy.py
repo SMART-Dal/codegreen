@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from codegreen.cli.cli import _classify_hotspot_verdict, _DEFAULT_HOTSPOT_TAXONOMY
+from codegreen.cli.project import _classify_hotspot_verdict
 
 
 def test_wrapper_low_self_ratio():
@@ -84,7 +84,7 @@ def test_ocp_add_new_verdict_via_rules_param():
     """OCP: a user can add a brand-new verdict (e.g., TYPE_6_LOCK_BOUND)
     by passing an extra rule entry to _classify_hotspot_verdict, without
     modifying the dispatch code or the existing rule list."""
-    from codegreen.cli.cli import _HOTSPOT_RULES
+    from codegreen.cli.project import _HOTSPOT_RULES
     custom = list(_HOTSPOT_RULES) + [{
         "verdict": "TYPE_6_LOCK_BOUND",
         "priority": 25,  # between wrapper and Type-2
@@ -102,9 +102,7 @@ def test_ocp_add_new_verdict_via_rules_param():
     assert v_default == "TYPE_1_DIRECT"  # falls through to relaxed Type-1
 
 
-def test_defaults_dict_consistent_with_helper():
-    """If a user passes config=None, the helper must use the same values
-    as _DEFAULT_HOTSPOT_TAXONOMY -- no drift between the two sources."""
+def test_default_thresholds_apply_without_a_config():
     # Boundary: exactly at type1 threshold (10%) -> TYPE_1_DIRECT
     assert _classify_hotspot_verdict(0.9, 10.0, 10.0, 10, 1.0) == "TYPE_1_DIRECT"
     # Just below threshold -> falls through to relaxed/minor

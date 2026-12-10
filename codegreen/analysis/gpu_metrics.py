@@ -8,8 +8,9 @@ nothing here branches on vendor or architecture):
                  {t_ns (CLOCK_MONOTONIC), <metric>: value} and whose .overhead_s is the sampler's CPU time.
   GPU_REPLAY     per-kernel counters from a replay tool (ncu), opt-in and expensive:
                  provider.command(argv, out) -> argv to run, provider.parse(out) -> [{kernel, <metric>: value}].
-  GPU_FRAMEWORKS framework traces -> launched kernels with their op and enclosing annotations:
-                 adapter.kernels(doc) -> [Kernel].
+  GPU_FRAMEWORKS framework traces -> launched kernels with their op, enclosing annotations and launching host
+                 stack: adapter.kernels(doc, offset_ns) -> [Kernel], adapter.offset_ns(doc) -> (offset, uncertainty)
+                 aligning the trace clock to CLOCK_MONOTONIC.
 Metric names, replay counters and roofline thresholds are data (config.json "gpu_metrics"); per-device
 peaks are host data the user declares (gpu_metrics.peaks in the user config, each with its source).
 Everything rides a profiled run, never a measured one.
@@ -19,7 +20,11 @@ kernel's value describes the windows it ran in, not the kernel alone; replay cou
 from __future__ import annotations
 
 import bisect
+import contextlib
+import json
+import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -55,6 +60,7 @@ class Kernel:
     dur_ns: int
     op: str                       # launching framework op ("" when the trace links none)
     annotations: tuple = ()       # enclosing user annotations of the launching op, outermost first
+    stack: tuple = ()             # launching host frames (func, file, line), root first; () when the trace links none
 
 
 class _Sampler:
@@ -153,29 +159,89 @@ class NcuReplay:
 
 
 class TorchTrace:
-    """torch.profiler export_chrome_trace: kernels (cat kernel) link to their launching cpu_op through args
-    "External id"; user_annotation ranges (record_function) containing that op are its annotations.
-    ts/dur are us on Kineto's clock; `offset_ns` moves them onto the sampler's monotonic clock."""
+    """torch.profiler export_chrome_trace (with_stack=True): a kernel (cat kernel) is launched by the cuda_runtime/
+    cuda_driver slice of its "correlation" id, else by the cpu_op of its "External id"; the launch's thread and time
+    pick the innermost python_function slice (the host stack, through "Python parent id") and the user_annotation
+    ranges (record_function) containing the op are its annotations. ts/dur are us on Kineto's clock, which is not
+    CLOCK_MONOTONIC: `capture` stores a clock bracket in the trace and `offset_ns` derives the shift from it."""
     name = "torch"
+    FRAME = re.compile(r"^(?P<file>.*)\((?P<line>\d+)\): (?P<func>.*)$")
 
     def probe(self) -> Availability:
         return Availability(self.name, True)
+
+    @contextlib.contextmanager
+    def capture(self, path):
+        """Profile the block with host stacks and write the trace to path with `codegreen_clock_sync`, the CLOCK_MONOTONIC
+        bracket of a marker slice, for `offset_ns`."""
+        from torch.profiler import ProfilerActivity, profile, record_function
+        marker = config()["clock_marker"]
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], with_stack=True) as prof:
+            t0 = time.monotonic_ns()
+            with record_function(marker):
+                pass
+            t1 = time.monotonic_ns()
+            yield
+        prof.export_chrome_trace(str(path))
+        doc = json.loads(Path(path).read_text())
+        doc["codegreen_clock_sync"] = {"marker": marker, "mono_start_ns": t0, "mono_end_ns": t1}
+        Path(path).write_text(json.dumps(doc))
+
+    def offset_ns(self, doc: dict) -> tuple[int, int]:
+        """(ns to add to Kineto ts to reach CLOCK_MONOTONIC, uncertainty): the marker slice lies inside the monotonic
+        bracket around it, so its start is placed at the bracket's centre slack and the uncertainty is half the slack."""
+        sync = doc.get("codegreen_clock_sync")
+        if sync is None:
+            raise ValueError("trace has no codegreen_clock_sync: record it with TorchTrace.capture")
+        marks = [e for e in doc["traceEvents"] if e.get("ph") == "X" and e.get("cat") == "user_annotation" and e["name"] == sync["marker"]]
+        if len(marks) != 1:
+            raise ValueError(f"expected one {sync['marker']!r} slice in the trace, found {len(marks)}")
+        slack = sync["mono_end_ns"] - sync["mono_start_ns"] - marks[0]["dur"] * 1000
+        if slack < 0:
+            raise ValueError("the marker slice is longer than its monotonic bracket: not one clock bracket of this trace")
+        return round(sync["mono_start_ns"] + slack / 2 - marks[0]["ts"] * 1000), math.ceil(slack / 2)
+
+    def host_stack(self, ev: list[dict]):
+        """(tid, t_us) -> host frames root first, from the python_function slices (empty when none contains t)."""
+        py = {e["args"]["Python id"]: e for e in ev if e.get("cat") == "python_function"}
+        lanes: dict = {}
+        for e in sorted(py.values(), key=lambda e: e["ts"]):
+            lanes.setdefault(e["tid"], []).append(e)
+        starts = {tid: [e["ts"] for e in es] for tid, es in lanes.items()}
+
+        def stack(tid, t):
+            i = bisect.bisect_right(starts.get(tid, []), t) - 1
+            e = lanes[tid][i] if i >= 0 else None
+            while e is not None and e["ts"] + e["dur"] < t:
+                e = py.get(e["args"]["Python parent id"])
+            chain = []
+            while e is not None:
+                m = self.FRAME.match(e["name"])
+                chain.append((m["func"], m["file"], int(m["line"])) if m else (e["name"], "", 0))
+                e = py.get(e["args"]["Python parent id"])
+            return tuple(reversed(chain))
+        return stack
 
     def kernels(self, doc: dict, offset_ns: int = 0) -> list[Kernel]:
         if "traceEvents" not in doc:
             raise ValueError("not a Chrome trace (no traceEvents)")
         ev = [e for e in doc["traceEvents"] if e.get("ph") == "X"]
         ops = {(e.get("args") or {}).get("External id"): e for e in ev if e.get("cat") == "cpu_op"}
+        launches = {(e.get("args") or {}).get("correlation"): e for e in ev if e.get("cat") in ("cuda_runtime", "cuda_driver")}
         notes = sorted((e["ts"], e["ts"] + e.get("dur", 0), e["name"]) for e in ev if e.get("cat") == "user_annotation")
+        stack = self.host_stack(ev)
         out = []
         for e in ev:
             if e.get("cat") != "kernel":
                 continue
-            op = ops.get((e.get("args") or {}).get("External id"))
+            a = e.get("args") or {}
+            op = ops.get(a.get("External id"))
             at = op["ts"] if op else None
+            site = launches.get(a.get("correlation")) or op
             out.append(Kernel(e.get("name", ""), int(e["ts"] * 1000) + offset_ns, int(e.get("dur", 0) * 1000),
                               op["name"] if op else "",
-                              tuple(n for s, t, n in notes if at is not None and s <= at <= t)))
+                              tuple(n for s, t, n in notes if at is not None and s <= at <= t),
+                              stack(site.get("tid"), site["ts"]) if site else ()))
         return out
 
 

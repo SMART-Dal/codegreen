@@ -24,9 +24,9 @@ def parse_checkpoints(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     points: list[dict[str, Any]] = []
     for i, cp in enumerate(raw):
         cid = cp.get("checkpoint_id", "")
-        parts = cid.split(":")
-        cp_type = parts[0] if parts else "unknown"
-        func = parts[1] if len(parts) > 1 else cid
+        cp_type, _, rest = cid.partition(":")
+        cp_type = cp_type or "unknown"
+        func = rest.rpartition(":")[0] or rest or cid
         ts = cp.get("timestamp", 0)
         joules = cp.get("joules", 0.0)
         watts = cp.get("watts", 0.0)

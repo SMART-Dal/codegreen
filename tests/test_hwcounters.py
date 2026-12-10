@@ -78,7 +78,6 @@ def test_hybrid_pmus_add_up_and_an_uncounted_core_type_does_not_hide_the_count()
 
 def test_a_host_without_cpuinfo_reports_an_unavailable_provider(monkeypatch, tmp_path):
     monkeypatch.setattr(hw, "CPUINFO", tmp_path / "absent")
-    monkeypatch.setattr("sys.platform", "darwin")
     p = hw.PerfCounters({"perf": "perf", "attribution": {"cache_misses": 10007}})
     a = p.probe()
     assert not a.available and "perf_event counters need Linux" in a.reason
@@ -202,7 +201,6 @@ def test_capabilities_metric_reports_unavailable_counters_on_a_host_without_perf
     monkeypatch.setattr(hw, "PROVIDERS", fresh)
     monkeypatch.setattr(metrics, "PROVIDERS", fresh)
     monkeypatch.setattr(hw, "CPUINFO", tmp_path / "absent")
-    monkeypatch.setattr("sys.platform", "darwin")
     r = CliRunner().invoke(app, ["capabilities", "metric"])
     assert r.exit_code == 0, r.output
     rep = json.loads(r.output)

@@ -1,0 +1,288 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "project_function.schema.json",
+  "title": "One item of a project report's functions map",
+  "description": "exclusive_pct, verdict, self_ratio, calls, energy_per_call_uj and file keep their names for ADEPT. Energy fields are null and verdict is 'unmeasured' for a function with no primary basis (primary_basis null); calls and energy_per_call_uj are null (unknown) for a function the probe pass did not instrument. As an embedded item it carries the project report's schema_version; stored standalone it carries its own",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "2"
+    },
+    "energy_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "energy_pct": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "exclusive_energy_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "exclusive_pct": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "self_ratio": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "verdict": {
+      "type": "string"
+    },
+    "file": {
+      "type": "string"
+    },
+    "line": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "wall_time_s": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "avg_power_w": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "calls": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "energy_per_call_uj": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "quality": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "primary_basis": {
+      "enum": [
+        "sampled",
+        "probe",
+        null
+      ]
+    },
+    "basis_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "basis_disagreement": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "sampled_self_dyn_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "sampled_total_dyn_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "sampled_self_raw_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "sampled_total_raw_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "sampled_self_share": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "sampled_total_share": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "sampled_self_share_ci": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      ]
+    },
+    "probe_excl_dyn_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_excl_we_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_excl_wt_ns": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_excl_share_raw": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_excl_share_dyn": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_incl_dyn_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_incl_we_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_incl_wt_ns": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_incl_share_raw": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_incl_share_dyn": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "probe_calls": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "probe_child_calls": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "probe_incl_wall_ns": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "probe_excl_wall_ns": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "probe_incl_cpu_ns": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "probe_excl_cpu_ns": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "energy_unit": {
+      "enum": [
+        "dyn_j",
+        "raw_j"
+      ]
+    },
+    "static_self_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "static_total_j": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "wait_ns": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "gpu": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "exclusive_pct",
+    "verdict",
+    "self_ratio",
+    "calls",
+    "energy_per_call_uj",
+    "file"
+  ],
+  "additionalProperties": true
+}

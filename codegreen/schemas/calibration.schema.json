@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "calibration.schema.json",
+  "title": "Idle power calibration (~/.codegreen/calibration.json): one entry per measurement configuration (sampler interval and samplers), each with per energy domain idle power statistics over a quiet host",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "2"
+    },
+    "timestamp": {
+      "type": "string"
+    },
+    "host": {
+      "type": "string"
+    },
+    "governor": {
+      "type": ["string", "null"]
+    },
+    "turbo": {
+      "type": ["boolean", "string", "null"]
+    },
+    "cstate_policy": {
+      "type": ["string", "null"]
+    },
+    "configurations": {
+      "type": "object",
+      "description": "keyed `<interval>ms/<samplers>` (calibrate.configuration_key)",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "sampler_interval_ms": {"type": "number", "exclusiveMinimum": 0},
+          "samplers": {"enum": ["parent", "parent+child", "parent+java_poller"]},
+          "providers": {"type": "array", "items": {"type": "string"}},
+          "domains": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {"mean_w": {"type": "number", "minimum": 0}, "boundary_mean_w": {"type": "number", "minimum": 0}, "std_w": {"type": "number", "minimum": 0}, "duration_s": {"type": "number", "exclusiveMinimum": 0}, "samples": {"type": "integer", "minimum": 1}, "span_s": {"type": "number", "exclusiveMinimum": 0}, "var_rate_w2s": {"type": "number", "minimum": 0}, "block_s": {"type": "number", "exclusiveMinimum": 0}, "n_blocks": {"type": "integer", "minimum": 1}, "block_means_w": {"type": "array", "items": {"type": "number"}, "minItems": 1}, "half_diff_w": {"type": "number"}, "half_bound_w": {"type": "number", "minimum": 0}, "boundary_diff_w": {"type": "number"}, "boundary_bound_w": {"type": "number", "minimum": 0}},
+              "required": ["mean_w", "boundary_mean_w", "std_w", "duration_s", "samples", "span_s", "var_rate_w2s", "block_s", "n_blocks", "block_means_w", "half_diff_w", "half_bound_w", "boundary_diff_w", "boundary_bound_w"],
+              "additionalProperties": false
+            },
+            "minProperties": 1
+          },
+          "summed": {
+            "type": "object",
+            "properties": {"domains": {"type": "array", "items": {"type": "string"}}, "var_rate_w2s": {"type": "number", "minimum": 0}, "block_s": {"type": "number", "exclusiveMinimum": 0}, "n_blocks": {"type": "integer", "minimum": 1}, "half_diff_w": {"type": "number"}, "half_bound_w": {"type": "number", "minimum": 0}},
+            "required": ["domains", "var_rate_w2s", "block_s", "n_blocks", "half_diff_w", "half_bound_w"],
+            "additionalProperties": false
+          },
+          "quiet_check": {
+            "type": "object",
+            "properties": {"max_busy_cpus": {"type": "number"}, "observed": {"type": "number"}, "quiet": {"type": "boolean"}},
+            "required": ["max_busy_cpus", "observed", "quiet"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["sampler_interval_ms", "samplers", "providers", "domains", "summed", "quiet_check"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+    "quiet_check": {
+      "type": "object",
+      "properties": {"max_busy_cpus": {"type": "number"}, "observed": {"type": "number"}, "quiet": {"type": "boolean"}},
+      "required": ["max_busy_cpus", "observed", "quiet"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["schema_version", "timestamp", "host", "governor", "turbo", "cstate_policy", "configurations", "quiet_check"],
+  "additionalProperties": false
+}

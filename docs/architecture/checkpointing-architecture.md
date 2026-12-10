@@ -324,8 +324,7 @@ checkpoint("process", "enter")  # Will have inv_1, inv_2, etc.
 ### Performance Tuning
 
 - **Minimal Checkpoints**: Only at function boundaries by default
-- **Dense Instrumentation**: Use `--precision high` for loop-level tracking
-- **Production Mode**: Use `--precision low` for minimal overhead
+- **Granularity**: `codegreen project -g coarse` instruments entry points only, `-g fine` every function
 
 ## References
 

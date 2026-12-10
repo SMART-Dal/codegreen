@@ -66,7 +66,7 @@ long enough to be resolved (see [Per-function quality](../user-guide/cli-referen
   `invalid_measurement:` and the reasons. An invalid measurement exits with
   code 3 instead of 0.
 - **Measure long enough.** The NEMB sampler reads the counters every 10 ms.
-  The measured window must span at least 2 readings, and a function is
+  The measured window must span at least 5 updates of the slowest provider (50 ms at the default 10 ms sampler), and a function is
   `measured` only when each call spans at least 10 readings (about 100 ms);
   shorter functions are `aggregate_only` or `below_resolution`. A run that is
   too short is invalid:
@@ -109,7 +109,7 @@ with codegreen.Session("training") as s:
         load_data()
     with s.task("train"):
         train()
-# writes codegreen_<pid>.json with per-task energy and per-domain breakdown
+# s.stop() returns the per-task energy and per-domain breakdown; output_file= also writes it
 ```
 
 C, C++ and Java single files (script arguments follow the file):

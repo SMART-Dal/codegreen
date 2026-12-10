@@ -37,8 +37,8 @@ Output with `measurement.default_sensors` set to `["rapl"]`:
 OK: session_api; tasks=2; total_energy_j=8.1415; hot_loop_result=2666664666667000000
 ```
 
-The report is also written to `codegreen_<pid>.json` in the working
-directory, with the top-level keys `meta`, `tasks`, `totals`, `sampler` and
+The report is written to a file only with `output_file=` (or `session.output_dir` in
+the config), with the top-level keys `meta`, `tasks`, `totals`, `sampler` and
 `validity`. The `warmup` task lasted 1.2 ms, under ten RAPL update intervals,
 so `validity.warnings` names it in `TASK_BELOW_RESOLUTION`; its energy is
 reported but not resolved. `stop()` also raises every validity reason and

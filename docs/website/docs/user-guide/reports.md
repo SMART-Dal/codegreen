@@ -8,7 +8,7 @@
 | `run` | mean, spread, CI, domains, validity | full report on stdout | redirect stdout |
 | `project` | per-run energy, hotspot table, validity | full report on stdout | `-o DIR` writes `DIR/project_results.json` |
 | `monitor` | live samples and a summary | summary on stdout | `-o FILE` streams JSON lines |
-| `Session` (Python) | | | `codegreen_<pid>.json` by default, or CSV |
+| `Session` (Python) | | | a file only with `output_file=` (JSON, or CSV) |
 
 In every report, energies are in joules (`_j`), times in seconds (`_s`) or
 nanoseconds (`_ns`) and power in watts (`_w`). The `validity` block and its
@@ -72,7 +72,7 @@ program is in the [Quick Start](../getting-started/quickstart.md)):
 | `per_function_energy.<f>.exclusive_j` | Energy of the function's own body: inclusive energy minus that of its instrumented callees. Exclusive energies partition the run |
 | `per_function_energy.<f>.energy_j` | Same as `inclusive_j` |
 | `per_function_energy.<f>.wall_time_s`, `calls`, `avg_power_w` | Time summed over calls, call count, `inclusive_j / wall_time_s` |
-| `per_function_energy.<f>.quality` | `measured`, `aggregate_only` or `below_resolution` ([Per-function quality](cli-reference.md#per-function-quality)) |
+| `per_function_energy.<f>.quality` | `measured`, `aggregate_only`, `below_resolution`, `gap_spanned` or `provider_lost` ([Per-function quality](cli-reference.md#per-function-quality)) |
 | `checkpoints[]` | The NEMB markers; see [Auto-instrumenter output format](../api/python.md#auto-instrumenter-output-format) |
 | `sampler`, `validity` | Sampler statistics and the verdict ([field list](cli-reference.md#exit-codes-and-measurement-validity)) |
 | `instrumentation_audit` | Instrumentation points found, checkpoints recorded, and whether a fine run fell back to coarse |
@@ -90,6 +90,16 @@ and `Quality`, sorted by exclusive energy.
 described in [Project Profiling](project-profiling.md#output). The two
 per-function schemas name exclusive energy differently: `project` uses
 `exclusive_energy_j`, `measure` uses `exclusive_j`.
+
+### Schemas and versions
+
+The JSON Schemas in `codegreen/schemas/` (`measure`, `run`, `session`, `project`, `project_function`, `attribution`, `static`,
+`gpu_attribution`, `calibration`, `cp_sum`, `cp_meta`, `timeseries`, `validate`) are the contract. A document that stands alone
+carries a `schema_version` (the attribution block's is the constant `"2"`; the `static`, `gpu_attribution` and
+`project_function` blocks carry it when written on their own, and `project` takes it from `schema_version("project")`).
+`timeseries` is a bare array, so it has no field to carry a version; its version is that of the document that embeds it.
+`analyze --json`, `capabilities` and `timeline` have no schema: `analyze` and `capabilities` are diagnostic listings of the
+installed tools and the source tree that change with them, and `timeline` writes a plot, not a report.
 
 ## Energy timeline plot
 

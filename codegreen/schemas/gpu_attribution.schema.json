@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gpu_attribution.schema.json",
+  "title": "gpu_domain_attribution result: GPU domain energy split over the host frames that launched its kernels",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "2"},
+    "run": {
+      "type": "object",
+      "properties": {"energy_j": {"type": "number"}, "dyn_j": {"type": "number"}, "static_j": {"type": "number", "minimum": 0}, "unattributed_dyn_j": {"type": "number"}, "unattributed_static_j": {"type": "number"}, "abs_raw_j": {"type": "number", "minimum": 0}, "abs_dyn_j": {"type": "number", "minimum": 0}, "attribution_pct": {"type": ["number", "null"]}, "kernels": {"type": "integer", "minimum": 0}, "kernel_busy_ns": {"type": "number", "minimum": 0}, "kernel_ns_outside": {"type": "number", "minimum": 0}, "intervals_without_kernel": {"type": "integer", "minimum": 0}, "negative_intervals": {"type": "integer", "minimum": 0}, "negative_dyn_intervals": {"type": "integer", "minimum": 0}, "valid": {"type": "boolean"}, "invalid_reason": {"type": ["string", "null"]}, "idle_w": {"type": "number", "minimum": 0}, "window_ns": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "flags": {"type": "array", "items": {"enum": ["KERNELS_OUTSIDE_WINDOW", "STATIC_RUN_LEVEL_ONLY"]}}, "assumptions": {"type": "array", "items": {"type": "string"}}},
+      "required": ["energy_j", "dyn_j", "static_j", "unattributed_dyn_j", "unattributed_static_j", "abs_raw_j", "abs_dyn_j", "attribution_pct", "kernels", "kernel_busy_ns", "kernel_ns_outside", "intervals_without_kernel", "negative_intervals", "negative_dyn_intervals", "valid", "invalid_reason", "idle_w", "window_ns", "flags", "assumptions"],
+      "additionalProperties": false
+    },
+    "methods": {
+      "type": "object",
+      "additionalProperties": {"type": "object", "properties": {"dyn_self_j": {"type": "number"}, "dyn_total_j": {"type": "number"}, "static_self_j": {"type": "number"}, "static_total_j": {"type": "number"}, "busy_ns": {"type": "number", "minimum": 0}, "kernels": {"type": "integer", "minimum": 0}, "self_share": {"type": ["number", "null"]}, "total_share": {"type": ["number", "null"]}}, "required": ["dyn_self_j", "dyn_total_j", "static_self_j", "static_total_j", "busy_ns", "kernels", "self_share", "total_share"], "additionalProperties": false}
+    },
+    "clock": {
+      "type": "object",
+      "properties": {"framework": {"type": "string"}, "offset_ns": {"type": "integer"}, "uncertainty_ns": {"type": "integer", "minimum": 0}},
+      "required": ["framework", "offset_ns", "uncertainty_ns"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["run", "methods"],
+  "additionalProperties": false
+}

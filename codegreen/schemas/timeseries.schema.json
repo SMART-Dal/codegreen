@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "timeseries.schema.json",
+  "title": "NEMB time series (list of samples, as meta.timeseries.sample_keys declares); the sample clock is CLOCK_MONOTONIC ns",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "properties": {
+      "t_ns": {"type": "integer"},
+      "energy_j": {"type": "number"},
+      "power_w": {"type": "number"},
+      "domain_j": {"type": "object"},
+      "domain_w": {"type": "object"}
+    },
+    "required": ["t_ns", "energy_j", "power_w"],
+    "additionalProperties": true
+  }
+}

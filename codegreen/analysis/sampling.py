@@ -19,6 +19,7 @@ share times the run's measured energy is a time-proportional estimate.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -72,16 +73,17 @@ def java_agent_option(out_dir: Path, interval: int, event: str = "cpu", root: st
             f"{'us' if event in TIME_EVENTS else ''},{FORMATS[fmt]},file={out_dir}/%p.{fmt}")
 
 
-def jfr_to_collapsed(jfr_paths: list[Path], out_dir: Path, root: str = "") -> list[Path]:
-    """Convert JFR files to collapsed stacks with line numbers (`jfrconv --cpu --lines -o collapsed
-    in.jfr out.collapsed`, jfrconv from the async-profiler release `root`); one out_dir/<stem>.collapsed per file."""
+def jfr_to_collapsed(jfr_paths: list[Path], out_dir: Path, root: str = "", mode: str = "--cpu") -> list[Path]:
+    """Convert JFR files to collapsed stacks with line numbers (`jfrconv <mode> --lines -o collapsed
+    in.jfr out.collapsed`, jfrconv from the async-profiler release `root`; mode --cpu or --wall); one
+    out_dir/<stem>.collapsed per file."""
     jfrconv = async_profiler_lib(root).parents[1] / "bin" / "jfrconv"
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     outs = []
     for jfr in jfr_paths:
         out = out_dir / f"{Path(jfr).stem}.collapsed"
-        cmd = [str(jfrconv), "--cpu", "--lines", "-o", "collapsed", str(jfr), str(out)]
+        cmd = [str(jfrconv), mode, "--lines", "-o", "collapsed", str(jfr), str(out)]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True)
         except FileNotFoundError as e:
@@ -164,52 +166,6 @@ def monotonic_minus_realtime_ns() -> int:
     return (m0 + m1) // 2 - r
 
 
-def energy_by_method(samples: list[tuple[int, tuple[str, ...]]],
-                     series: list[tuple[int, float]]) -> dict:
-    """Per-method energy from timestamped stack samples and a cumulative
-    energy series on the same clock (NEMB time series: t_ns, energy_j).
-
-    Each series interval's energy is split equally across the CPU samples
-    that fall in it (a fixed-interval sampler gives each sample equal CPU
-    time, so concurrent threads share the package energy of the interval);
-    self energy goes to the leaf frame, total energy once to every distinct
-    frame of the stack. Intervals without samples are reported as
-    unattributed rather than dropped, so methods + unattributed = measured.
-    Interval energies stay signed: a decreasing series (a provider restarted
-    or a counter went backwards) is counted in negative_intervals and makes
-    the result invalid (valid False, invalid_reason "negative_energy"), never
-    an error that drops the rest of the analysis. `frames` is leaf-last."""
-    series = sorted(series)
-    if len(series) < 2:
-        raise ValueError("energy series needs at least two readings")
-    t0, t1 = series[0][0], series[-1][0]
-    inside = sorted((t, f) for t, f in samples if t0 <= t < t1)
-    if samples and not inside:
-        raise ValueError("no sample falls inside the energy series: clocks not aligned")
-    self_j: dict[str, float] = {}
-    total_j: dict[str, float] = {}
-    unattributed, i, negative = 0.0, 0, 0
-    for k in range(len(series) - 1):
-        (_, ea), (tb, eb) = series[k], series[k + 1]
-        negative += eb < ea
-        j = i
-        while j < len(inside) and inside[j][0] < tb:
-            j += 1
-        if j == i:
-            unattributed += eb - ea
-            continue
-        share = (eb - ea) / (j - i)
-        for _, frames in inside[i:j]:
-            self_j[frames[-1]] = self_j.get(frames[-1], 0.0) + share
-            for name in set(frames):
-                total_j[name] = total_j.get(name, 0.0) + share
-        i = j
-    return {"energy_j": series[-1][1] - series[0][1], "unattributed_j": unattributed, "valid": not negative,
-            "invalid_reason": "negative_energy" if negative else None, "negative_intervals": negative,
-            "samples_used": len(inside), "samples_outside": len(samples) - len(inside),
-            "methods": {n: {"self_j": self_j.get(n, 0.0), "total_j": total_j[n]} for n in total_j}}
-
-
 # --- Event samplers (the `events` component of a language adapter, codegreen.analysis.languages) ---------------------
 # How to sample an event (a CPU timer or a hardware event) with call stacks, where the collapsed stacks land, and how a
 # collapsed frame normalizes to (scope, name, line). Metric providers (metrics.py) attribute their events through these,
@@ -220,44 +176,100 @@ _PYPERF = re.compile(r"py::(?P<func>[^:]+):(?P<file>.+)")
 Frame = Optional[tuple[str, str, Optional[int]]]
 
 
+NEMB_CLOCK = "CLOCK_MONOTONIC"   # perf stamps samples on the clock of the NEMB time series
+
+
 def perf_record_argv(argv: list[str], event: str, period: int, out: Path, perf: str) -> list[str]:
-    """`perf record` sampling `event` every `period` occurrences with call stacks into `out`."""
-    return [perf, "record", "-e", event, "-c", str(int(period)), "-g", "-o", str(out), "--", *argv]
+    """`perf record` sampling `event` every `period` occurrences with call stacks into `out`, stamped on NEMB's clock."""
+    return [perf, "record", "-e", event, "-c", str(int(period)), "-g", "-k", NEMB_CLOCK, "-o", str(out), "--", *argv]
 
 
-def parse_perf_script(text: str) -> Counter:
-    """{root-first frame tuple: samples} from `perf script -F comm,period,event,ip,sym`: a header line per sample
-    (comm, period, event:) then its frames leaf first ('ip sym+0xoff'), a blank line between samples. Weights are sample
-    counts, as in async-profiler's collapsed output, so every backend's stacks share one unit (each sample stands for the
-    recording's fixed period of events). A header without an integer period means the output is not in the requested
-    format and raises; a sample without frames is kept as an [unknown] stack, so no sample's weight is lost."""
-    out: Counter = Counter()
-    head, frames = None, []
+_PERF_HEAD = re.compile(r"(?P<comm>.+?)\s+(?:(?P<pid>\d+)/(?P<tid>\d+)\s+)?(?:(?P<sec>\d+)\.(?P<frac>\d+):\s+)?(?P<period>\d+)\s+\S+:\s*")
+
+
+def parse_perf_samples(text: str) -> list[tuple]:
+    """[(t_ns or None, pid or None, tid or None, comm, period, frames root first)] of `perf script -F
+    comm,pid,tid,time,period,event,ip,sym` (pid/tid and time are optional): a header line per sample then its frames
+    leaf first ('ip sym+0xoff'), a blank line between samples. A header without an integer period means the output is
+    not in the requested format and raises; a sample without frames is kept as an [unknown] stack, so no sample's
+    weight is lost."""
+    out, head, frames = [], None, []
     for line in [*text.splitlines(), ""]:
         if not line.strip():
             if head is not None:
-                out[tuple(reversed(frames)) or ("[unknown]",)] += 1
+                t = int(head["sec"]) * 10**9 + int(head["frac"].ljust(9, "0")[:9]) if head["sec"] else None
+                pid, tid = (int(head["pid"]), int(head["tid"])) if head["pid"] else (None, None)
+                out.append((t, pid, tid, head["comm"], int(head["period"]), tuple(reversed(frames)) or ("[unknown]",)))
             head, frames = None, []
         elif line[0].isspace():
             frames.append(_OFFSET.sub("", line.strip().partition(" ")[2].strip() or "[unknown]"))
-        elif not any(t.isdigit() for t in line.split()):
-            raise ValueError(f"perf script sample header without an integer period: {line!r}")
         else:
-            head = line
+            head = _PERF_HEAD.fullmatch(line)
+            if head is None:
+                raise ValueError(f"perf script sample header without an integer period: {line!r}")
     return out
+
+
+def parse_perf_script(text: str) -> Counter:
+    """{root-first frame tuple: samples}: weights are sample counts, as in async-profiler's collapsed output, so every
+    backend's stacks share one unit (each sample stands for the recording's fixed period of events)."""
+    return Counter(s[5] for s in parse_perf_samples(text))
+
+
+def perf_script(perf_data: Path, perf: str) -> str:
+    argv = [perf, "script", "-F", "comm,pid,tid,time,period,event,ip,sym", "-i", str(perf_data)]
+    p = subprocess.run(argv, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"{shlex.join(argv)} exited {p.returncode}: {p.stderr.strip()[-300:]}")
+    return p.stdout
 
 
 def perf_script_to_collapsed(perf_data: Path, out: Path, perf: str) -> Path:
     """`perf script` of a recording written as collapsed stacks (root first, sample counts) to `out`."""
-    argv = [perf, "script", "-F", "comm,period,event,ip,sym", "-i", str(perf_data)]
-    p = subprocess.run(argv, capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"{shlex.join(argv)} exited {p.returncode}: {p.stderr.strip()[-300:]}")
-    stacks = parse_perf_script(p.stdout)
+    stacks = parse_perf_script(perf_script(perf_data, perf))
     if not stacks:
         raise ValueError(f"{perf_data}: perf recorded no samples")
     Path(out).write_text("".join(f"{';'.join(fr)} {n}\n" for fr, n in stacks.items()))
     return Path(out)
+
+
+def jfr_events(jfr: Path, event: str, tool: str = "jfr") -> list[dict]:
+    """The `event` records of a JFR file (`jfr print --json --events <event>`, the JDK's tool)."""
+    argv = [tool, "print", "--json", "--events", event, str(jfr)]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True)
+    except FileNotFoundError as e:
+        raise FileNotFoundError(f"{shlex.join(argv)}: {e}") from e
+    if p.returncode != 0:
+        raise RuntimeError(f"{shlex.join(argv)} exited {p.returncode}: {p.stderr.strip()[-300:]}")
+    return json.loads(p.stdout)["recording"]["events"]
+
+
+def jfr_frame(f: dict) -> str:
+    """'pkg.Class.method:line' of a JFR frame (a shared-object frame is its bare function name), the collapsed-frame
+    grammar of jfrconv --lines so one frame_re reads both."""
+    m = f["method"]
+    cls = (m["type"]["name"] or "") if m.get("type") else ""
+    return m["name"] if not cls or ".so" in cls else f"{cls}.{m['name']}:{f.get('lineNumber') or 0}"
+
+
+def jfr_samples(jfr: Path, event: str, tool: str, offset_ns: int, period_ns: float, root_re: str) -> tuple[list[tuple], set]:
+    """(timed samples [(t_ns, (pid, os_tid), thread_name, frames root first, period_ns)], root threads) of one <pid>.jfr:
+    startTime (wall clock) is moved onto CLOCK_MONOTONIC by `offset_ns` (monotonic_minus_realtime_ns); the root thread is
+    a thread whose name matches `root_re` (the JVM renames the `main` thread DestroyJavaVM when main() returns, and the
+    recording keeps the last name)."""
+    from codegreen.analysis.timeline import _wall_ns
+    pid, out, roots, root = int(jfr.stem), [], set(), re.compile(root_re)
+    for ev in jfr_events(jfr, event, tool):
+        v = ev["values"]
+        th = v["sampledThread"] or {}
+        key = (pid, th.get("osThreadId"))
+        name = th.get("javaName") or th.get("osName") or ""
+        if root.fullmatch(name):
+            roots.add(key)
+        t, frames = _wall_ns(v["startTime"]) + offset_ns, tuple(jfr_frame(f) for f in reversed((v.get("stackTrace") or {}).get("frames", [])))
+        out += [(t + round(i * period_ns), key, name, frames, period_ns) for i in range(int(v.get("samples") or 1))]  # async-profiler batches an unchanged idle thread's wall samples into one event stamped at its first sample (4.5: a 2 s sleep gives 1000- and 999-sample events 1 s apart from its start)
+    return out, roots
 
 
 @dataclass(frozen=True)

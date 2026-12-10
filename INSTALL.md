@@ -284,9 +284,8 @@ CodeGreen has two parts:
 
 1. **Python package** (~2000 lines): CLI (`src/cli/`), instrumentation engine (`src/instrumentation/`), analysis/EFG (`src/analysis/`), benchmark harness (`benchmark/`). Pure Python, no compilation needed.
 
-2. **C++ NEMB backend** (~5000 lines): Native Energy Measurement Backend. Compiles to two artifacts:
+2. **C++ NEMB backend** (~5000 lines): Native Energy Measurement Backend. Compiles to one artifact (the CLI is the Python `codegreen` entry point; no native binary is built):
    - `lib/libcodegreen-nemb.so` (~7.5MB) -- shared library that reads RAPL MSRs, polls energy counters at 1ms intervals, manages checkpoint ring buffers, and correlates timestamps with energy.
-   - `build/bin/codegreen` (~5MB) -- CLI binary that links against the shared library. Handles sensor initialization, process spawning, and checkpoint I/O.
 
    The C++ code depends on: `jsoncpp` (JSON config parsing), `libcurl` (for future remote features), `sqlite3` (result storage), `pthreads` (background measurement thread).
 
@@ -306,9 +305,9 @@ The CI/CD pipeline at `.github/workflows/build-and-publish.yml` uses `cibuildwhe
    cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_RPATH=$ORIGIN/../lib
    cmake --build . --config Release
    ```
-   The `-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib` sets the runtime library search path relative to the binary, so `libcodegreen-nemb.so` is found after `pip install` without `LD_LIBRARY_PATH`.
+   The `-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib` sets the runtime library search path relative to the installed files, so `libcodegreen-nemb.so` is found after `pip install` without `LD_LIBRARY_PATH`.
 
-4. **Binary packaged into wheel**: `setup.py`'s `BuildWithCMake` class copies `lib/libcodegreen-nemb.so` and `build/bin/codegreen` into the wheel's `src/lib/` and `src/bin/` directories. The `BinaryDistribution` class marks the wheel as platform-specific (not `none-any`).
+4. **Binary packaged into wheel**: `setup.py`'s `BuildWithCMake` class copies `lib/libcodegreen-nemb.so` into the wheel's `src/lib/` directory. The `BinaryDistribution` class marks the wheel as platform-specific (not `none-any`).
 
 5. **Separate wheel per Python version**: `cibuildwheel` builds for cp39, cp310, cp311, cp312, cp313. Each wheel is tagged like `codegreen-0.2.0-cp311-cp311-manylinux_2_28_x86_64.whl`.
 
@@ -375,7 +374,7 @@ gh run view <run-id> --log-failed
 
 # Reproduce locally (simulates what cibuildwheel does)
 python setup.py bdist_wheel
-unzip -l dist/*.whl | grep -E "\.so|/bin/codegreen"  # verify binary in wheel
+unzip -l dist/*.whl | grep -E "\.so"  # verify the library in wheel
 
 # Test wheel in clean environment (run from /tmp, not project dir)
 cd /tmp

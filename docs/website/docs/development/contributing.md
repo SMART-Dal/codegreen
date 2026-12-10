@@ -32,8 +32,8 @@ change:
 3. Add a runtime bridge under
    `codegreen/instrumentation/language_runtimes/<language>/` that calls
    `nemb_mark_checkpoint` (see [Core API](../api/core.md#language-runtimes)).
-4. Add the language to the `Language` enum in `codegreen/cli/cli.py` and, for
-   `measure`, its run command in `_run_energy_measurement`.
+4. Add the language to the `Language` enum in `codegreen/cli/common.py` and, for
+   `measure`, its run command in `_run_energy_measurement` (`codegreen/cli/run_measure.py`).
 
 ## Pull requests
 

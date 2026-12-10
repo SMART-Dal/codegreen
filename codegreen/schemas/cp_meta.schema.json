@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cp_meta.schema.json",
+  "title": "One CG_CP_META line (after the CG_CP_META| prefix): the sampler block of one process of an in-process probe runtime (Java standalone), shaped like the NEMB sampler block (marker_reads last_poll: gaps are between polls, judged against the poll period, gap_indices are poll indices), plus the runtime's probe-cost calibration and probe facts. registry is null and concurrent_sessions empty where the runtime cannot join the host session registry; sampler_cpu is null where the sampler thread cannot be pinned.",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "2"},
+    "pid": {"type": "integer"},
+    "marker_reads": {"const": "last_poll"},
+    "interval_ms": {"type": "number"},
+    "readings": {"type": "integer", "minimum": 0},
+    "failed_reads": {"type": "integer", "minimum": 0},
+    "partial_readings": {"type": "integer", "minimum": 0},
+    "first_ns": {"type": "integer"},
+    "last_ns": {"type": "integer"},
+    "max_gap_ns": {"type": "integer", "minimum": 0},
+    "affinity_cpus": {"type": "integer"},
+    "sampler_affinity_cpus": {"type": "integer"},
+    "sampler_cpu": {"type": ["integer", "null"]},
+    "codegreen_cpu_ns": {"type": ["integer", "null"], "description": "CPU time of the runtime's own poller thread (null without thread CPU time)"},
+    "calibration_cpu_ns": {"type": ["integer", "null"], "description": "CPU time of the runtime's startup probe calibration in this process (null without thread CPU time); with codegreen_cpu_ns it is the CPU the overhead check leaves out of the workload's"},
+    "gap_threshold_ns": {"type": "integer", "minimum": 0},
+    "gaps_over_threshold": {"type": "integer", "minimum": 0},
+    "gap_hist": {
+      "type": "object",
+      "properties": {
+        "edges_ns": {"type": "array", "items": {"type": "integer"}},
+        "counts": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+      },
+      "required": ["edges_ns", "counts"],
+      "additionalProperties": false
+    },
+    "gap_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+    "registry": {"type": ["object", "null"]},
+    "concurrent_sessions": {"type": "array", "items": {"type": "object"}},
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "hardware_type": {"type": "string"},
+          "energy_source": {"type": "string"},
+          "boundary_source": {"type": "string"},
+          "update_interval_ms": {"type": "number"},
+          "counter_group": {"type": "string"},
+          "rejected": {"type": "integer"},
+          "held": {"type": "integer"},
+          "lost": {"type": "boolean"},
+          "lost_ns": {"type": "integer", "minimum": 0},
+          "domains": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["name", "hardware_type", "energy_source", "boundary_source", "update_interval_ms", "counter_group", "rejected", "held", "lost", "lost_ns", "domains"],
+        "additionalProperties": false
+      }
+    },
+    "calibration": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": {"const": true},
+        "pairs": {"type": "integer", "minimum": 1},
+        "blocks": {"type": "integer", "minimum": 1},
+        "c_self_wall_ns": {"type": "number"},
+        "c_child_wall_ns": {"type": "number"},
+        "c_self_cpu_ns": {"type": ["number", "null"]},
+        "c_child_cpu_ns": {"type": ["number", "null"]}
+      },
+      "required": ["enabled", "pairs", "blocks", "c_self_wall_ns", "c_child_wall_ns", "c_self_cpu_ns", "c_child_cpu_ns"],
+      "additionalProperties": false
+    },
+    "probe": {
+      "type": "object",
+      "properties": {
+        "thread_cpu": {"type": "boolean"},
+        "process_cpu": {"type": "boolean"},
+        "process_cpu_resolution_ns": {"type": ["integer", "null"]},
+        "energy_rate": {"type": "boolean"},
+        "legacy_events": {"type": "boolean"}
+      },
+      "required": ["thread_cpu", "process_cpu", "process_cpu_resolution_ns", "energy_rate", "legacy_events"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["schema_version", "pid", "marker_reads", "interval_ms", "readings", "failed_reads", "partial_readings", "first_ns", "last_ns", "max_gap_ns", "affinity_cpus", "sampler_affinity_cpus", "sampler_cpu", "codegreen_cpu_ns", "gap_threshold_ns", "gaps_over_threshold", "gap_hist", "gap_indices", "registry", "concurrent_sessions", "providers", "calibration", "probe"],
+  "additionalProperties": false
+}

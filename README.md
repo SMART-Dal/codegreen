@@ -86,11 +86,12 @@ codegreen measure python script.py -g fine --export-plot energy.html
 ### Project profiling, monitoring and timelines
 
 ```bash
-# Per-function hotspots for a whole project (build once, run, attribute)
+# Per-function hotspots for a whole project (instrumented in a copy: sampled pass, optional probe pass)
 codegreen project python ./src -r "python main.py" -s "**/*.py"
+codegreen project java . -b "mvn -q package -DskipTests" -r "java -jar target/app.jar" --basis auto --select sampled --overhead-check
 
 # GPU work attributed to the launching function (torch/CUDA)
-codegreen project python ./src -r "python train.py" --sync-device cuda
+codegreen project python ./src -r "python train.py" --basis probe --sync-device cuda
 
 # Continuous host or per-PID sampling, optional OTLP / Prometheus export
 codegreen monitor -d 30 -o energy.jsonl

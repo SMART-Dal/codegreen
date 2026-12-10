@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "run.schema.json",
+  "title": "`codegreen run --json` document (success and failure payloads); fields beyond these are open while the attribution fields are added",
+  "type": "object",
+  "properties": {
+    "meta": {
+      "type": "object",
+      "properties": {"schema_version": {"const": "2"}, "run_id": {"type": "string"}, "started_at": {"type": "string"}, "ended_at": {"type": "string"}, "duration_total_s": {"type": "number"}, "hostname": {"type": "string"}, "measurement_quality": {"type": "string"}, "domain_support": {"type": "string"}, "timeseries": {"type": "object"}},
+      "required": ["schema_version"]
+    },
+    "command": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "backend": {
+      "type": "object",
+      "properties": {"name": {"type": "string"}, "driver": {"type": "string"}, "domains_seen": {"type": "array", "items": {"type": "string"}}},
+      "required": ["name", "driver", "domains_seen"],
+      "additionalProperties": true
+    },
+    "success": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": "string"
+    },
+    "runs": {
+      "type": "object"
+    },
+    "energy_j": {
+      "type": "object"
+    },
+    "duration_s": {
+      "type": "object"
+    },
+    "power_w": {
+      "type": "object"
+    },
+    "budget_exceeded": {
+      "type": "boolean"
+    },
+    "validity": {
+      "type": "object"
+    },
+    "sampler": {
+      "type": ["object", "null"]
+    },
+    "domains": {
+      "type": "object"
+    },
+    "domains_power_w": {
+      "type": "object"
+    },
+    "filtered": {
+      "type": "object"
+    },
+    "budget_j": {
+      "type": "number"
+    }
+  },
+  "required": ["meta", "command", "backend"],
+  "additionalProperties": true
+}

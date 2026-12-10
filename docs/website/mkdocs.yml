@@ -154,6 +154,8 @@ nav:
     - CLI Reference: user-guide/cli-reference.md
     - Project Profiling: user-guide/project-profiling.md
     - Continuous Monitoring: user-guide/continuous-monitoring.md
+    - Attribution Model: user-guide/attribution-model.md
+    - Validation: user-guide/validation.md
     - Reports and Visualization: user-guide/reports.md
     - Code Analysis: user-guide/code-analysis.md
     - CI/CD Integration: user-guide/cicd-integration.md
@@ -195,7 +197,7 @@ nav:
 
 extra:
   # Auto-replaced by .github/workflows/docs.yml from pyproject.toml at build time.
-  version_label: v0.5.0
+  version_label: v0.6.0
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/SMART-Dal/codegreen

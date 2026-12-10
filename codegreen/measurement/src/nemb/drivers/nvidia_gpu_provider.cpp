@@ -6,6 +6,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -59,6 +60,13 @@ typedef struct {
     unsigned int memory;
 } nvmlUtilization_t;
 
+typedef struct {  // nvmlProcessInfo_t of the _v3 process-list calls
+    unsigned int pid;
+    unsigned long long usedGpuMemory;
+    unsigned int gpuInstanceId;
+    unsigned int computeInstanceId;
+} nvmlProcessInfo_t;
+
 // Runtime-loaded NVML function pointers
 struct NvmlAPI {
     using Init_t = nvmlReturn_t(*)();
@@ -77,6 +85,7 @@ struct NvmlAPI {
     using SystemGetDriverVersion_t = nvmlReturn_t(*)(char*, unsigned int);
     using SystemGetNVMLVersion_t = nvmlReturn_t(*)(char*, unsigned int);
     using ErrorString_t = const char*(*)(nvmlReturn_t);
+    using DeviceGetProcesses_t = nvmlReturn_t(*)(nvmlDevice_t, unsigned int*, nvmlProcessInfo_t*);
 
     Init_t Init = nullptr;
     Shutdown_t Shutdown = nullptr;
@@ -94,6 +103,7 @@ struct NvmlAPI {
     SystemGetDriverVersion_t SystemGetDriverVersion = nullptr;
     SystemGetNVMLVersion_t SystemGetNVMLVersion = nullptr;
     ErrorString_t ErrorString = nullptr;
+    DeviceGetProcesses_t DeviceGetComputeRunningProcesses = nullptr, DeviceGetGraphicsRunningProcesses = nullptr;
 
     void* lib_handle = nullptr;
     bool loaded = false;
@@ -179,6 +189,8 @@ struct NvmlAPI {
         SystemGetDriverVersion = resolve<SystemGetDriverVersion_t>("nvmlSystemGetDriverVersion");
         SystemGetNVMLVersion = resolve<SystemGetNVMLVersion_t>("nvmlSystemGetNVMLVersion");
         ErrorString = resolve<ErrorString_t>("nvmlErrorString");
+        DeviceGetComputeRunningProcesses = resolve<DeviceGetProcesses_t>("nvmlDeviceGetComputeRunningProcesses_v3");
+        DeviceGetGraphicsRunningProcesses = resolve<DeviceGetProcesses_t>("nvmlDeviceGetGraphicsRunningProcesses_v3");
 
         // Minimum required: Init + Shutdown + DeviceGetCount + GetHandle + GetPowerUsage
         loaded = Init && Shutdown && DeviceGetCount && DeviceGetHandleByIndex && DeviceGetPowerUsage;
@@ -260,8 +272,40 @@ namespace {
         EnergyProvider::register_provider("nvidia_gpu", []() {
             return std::make_unique<NVIDIAGPUProvider>();
         });
+        EnergyProvider::register_process_source("nvidia_gpu", NVIDIAGPUProvider::running_processes);
         return true;
     }();
+}
+
+NVIDIAGPUProvider::DeviceProcesses NVIDIAGPUProvider::running_processes() {
+    auto& api = nvml();
+    if (!api.load()) throw std::runtime_error("NVML library not found");
+    if (!api.DeviceGetComputeRunningProcesses || !api.DeviceGetGraphicsRunningProcesses)
+        throw std::runtime_error("NVML has no nvmlDevice{Compute,Graphics}RunningProcesses_v3");
+    // Initialized once per process and kept: nvmlInit is counted, so the providers' own init/shutdown pairs are unaffected.
+    static const nvmlReturn_t init = api.Init();
+    if (init != NVML_SUCCESS) throw std::runtime_error(std::string("NVML init failed: ") + api.error_string(init));
+    unsigned int count = 0;
+    if (nvmlReturn_t r = api.DeviceGetCount(&count); r != NVML_SUCCESS) throw std::runtime_error(std::string("NVML device count: ") + api.error_string(r));
+    DeviceProcesses out;
+    for (unsigned int i = 0; i < count; ++i) {
+        nvmlDevice_t h;
+        if (nvmlReturn_t r = api.DeviceGetHandleByIndex(i, &h); r != NVML_SUCCESS) throw std::runtime_error(std::string("NVML device handle: ") + api.error_string(r));
+        auto& pids = out["gpu" + std::to_string(i)];
+        for (auto list : {api.DeviceGetComputeRunningProcesses, api.DeviceGetGraphicsRunningProcesses}) {
+            std::vector<nvmlProcessInfo_t> info(16);
+            unsigned int n = static_cast<unsigned int>(info.size());
+            nvmlReturn_t r = list(h, &n, info.data());
+            if (r == NVML_ERROR_INSUFFICIENT_SIZE) {  // the process count can change between the two calls: ask with headroom
+                info.resize(n + 16);
+                n = static_cast<unsigned int>(info.size());
+                r = list(h, &n, info.data());
+            }
+            if (r != NVML_SUCCESS) throw std::runtime_error("NVML process list of gpu" + std::to_string(i) + ": " + api.error_string(r));
+            for (unsigned int k = 0; k < n; ++k) pids.insert(info[k].pid);
+        }
+    }
+    return out;
 }
 
 NVIDIAGPUProvider::NVIDIAGPUProvider() = default;

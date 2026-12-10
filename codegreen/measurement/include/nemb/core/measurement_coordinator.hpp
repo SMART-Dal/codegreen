@@ -10,6 +10,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
+#include <functional>
+#include <future>
+#include <string>
 
 namespace codegreen::nemb {
 
@@ -21,11 +24,11 @@ namespace codegreen::nemb {
  */
 struct SynchronizedReading {
     uint64_t common_timestamp_ns{0};                   ///< Aligned timestamp for all readings
-    std::vector<EnergyReading> provider_readings;      ///< Individual provider measurements
-    double total_system_power_watts{0.0};             ///< Aggregated system power (raw, never filtered)
+    std::vector<EnergyReading> provider_readings;      ///< Every provider's measurement, valid or not (EnergyReading::valid)
+    double total_system_power_watts{0.0};             ///< Aggregated system power of the valid providers (raw, never filtered)
     double filtered_system_power_watts{0.0};          ///< EMA of total_system_power_watts; set only when power_filtered
     bool power_filtered{false};                       ///< real-time filtering was on for this reading
-    double total_system_energy_joules{0.0};           ///< Aggregated system energy
+    double total_system_energy_joules{0.0};           ///< Aggregated energy of the valid providers
     double measurement_confidence{0.0};               ///< Overall confidence (0-1)
     
     // Quality metrics
@@ -44,15 +47,26 @@ struct SynchronizedReading {
  */
 struct CoordinatorConfig {
     std::chrono::milliseconds measurement_interval{10};  ///< Target measurement interval
-    double temporal_alignment_tolerance_ms{1.0};         ///< Time alignment tolerance
     double cross_validation_threshold{0.1};              ///< 10% deviation threshold
     bool enable_real_time_filtering{false};              ///< Add an EMA power next to the raw power (never replaces it)
     bool enable_outlier_detection{true};                 ///< Remove measurement outliers
     uint32_t measurement_buffer_size{1000};              ///< Circular buffer size
     bool auto_restart_failed_providers{true};            ///< Restart failed providers
-    std::chrono::seconds provider_restart_interval{30};  ///< How often to retry failed providers
+    std::chrono::milliseconds provider_restart_interval{30000};  ///< How often to retry failed providers
     uint32_t max_consecutive_failures{5};                ///< Failed reads (or devices' failed reads) before a provider/device is lost
+    std::string sampler_cpu{"off"};                      ///< "auto" | "off" | CPU number the sampler thread is pinned to (see resolve_sampler_cpu)
+    std::function<void(const SynchronizedReading&)> on_reading;  ///< Called by the sampler thread with every buffered reading
 };
+
+/**
+ * @brief CPU for the sampler thread under `spec` ("auto" | "off" | number), -1 for none. "auto" is the first CPU of the
+ * process's allowed set that is not in CODEGREEN_WORKLOAD_CPUS (taskset syntax, e.g. "0-3,8"; set by the launcher), none
+ * when that variable is unset. CODEGREEN_SAMPLER_CPU, when set, replaces `spec` ("off" means no pin). A malformed spec throws
+ * std::runtime_error. A CPU number outside the process's allowed set, or "auto" with every allowed CPU taken, does not
+ * throw: -1 is returned and `shares` (when given) receives the reason, the sampler then sharing the workload's CPUs.
+ * Linux only; elsewhere always -1.
+ */
+int resolve_sampler_cpu(const std::string& spec, std::string* shares = nullptr);
 
 /**
  * @brief Central coordinator for multi-source energy measurements
@@ -107,8 +121,9 @@ public:
     SynchronizedReading get_synchronized_reading(bool boundary = false, bool shared = false);
 
     /**
-     * @brief Take one sampler reading now. A reading with a failed provider is counted in
-     * rejected_readings() and in that provider's rejected count; returns false then.
+     * @brief Take one sampler reading now. A failed provider read is counted in that provider's rejected count and
+     * leaves the reading's other providers valid (per-provider validity); the reading is rejected (counted in
+     * rejected_readings(), returns false) only when no provider read succeeded.
      */
     bool sample_now(SynchronizedReading& out);
     
@@ -175,6 +190,9 @@ public:
         uint64_t readings{0};      ///< successful non-boundary reads (sampler, one-shot)
         uint64_t last_ns{0};       ///< monotonic time of the last successful non-boundary read
         uint64_t max_stall_ns{0};  ///< longest span its cumulative energy did not change across those reads (incl. the tail)
+        bool lost{false};          ///< marked failed (more than max_consecutive_failures failed reads) and not restarted since
+        uint64_t lost_ns{0};       ///< monotonic time it was last marked failed, 0 = never
+        std::vector<std::string> domains;  ///< energy domains of its last valid reading
     };
     std::map<std::string, ProviderCounts> provider_counts() const;
 
@@ -218,6 +236,24 @@ public:
     /** @brief CPUs in the process affinity mask and in the sampler thread's mask, captured at start (-1 unreadable). */
     int affinity_cpus() const { return affinity_cpus_.load(); }
     int sampler_affinity_cpus() const { return sampler_affinity_cpus_.load(); }
+    /** @brief CPU the sampler thread is pinned to, -1 when not pinned. */
+    int sampler_cpu() const { return sampler_cpu_.load(); }
+    /** @brief OS thread id of the sampler thread (-1 where there is none), so a caller can leave it out when it moves the process's other threads. */
+    int sampler_tid() const { return sampler_tid_; }
+    /** @brief CPU time (ns) NEMB's own threads (sampler, provider health) have used: live while running, else the total at stop. */
+    uint64_t own_cpu_ns();
+    /** @brief Sampler-placement warnings found at start (code -> message): SAMPLER_SHARES_WORKLOAD_CPUS when the sampler could
+     * not be kept off the workload's CPUs, WORKLOAD_CPUS_OUTSIDE_MASK when CODEGREEN_WORKLOAD_CPUS names CPUs the process may not use. */
+    const std::map<std::string, std::string>& sampler_warnings() const { return sampler_warnings_; }
+    /**
+     * @brief Placement check at report time: the start warnings plus SAMPLER_SHARES_WORKLOAD_CPUS when any other thread of the
+     * process (/proc/self/task, each Cpus_allowed_list) may still run on the sampler's CPU. `thread_check` is "not_pinned" (no
+     * sampler CPU), "ok", "shared", or "unavailable" (not Linux).
+     */
+    struct CpuReport { std::string thread_check; std::map<std::string, std::string> warnings; };
+    CpuReport sampler_cpu_report() const;
+    /** @brief A task run by the health thread every `interval` (before start_measurements); used for the session registry rescan. */
+    void set_periodic(std::function<void()> task, std::chrono::milliseconds interval) { periodic_ = std::move(task); periodic_interval_ = interval; }
 
 private:
     // Configuration
@@ -233,8 +269,9 @@ private:
         uint32_t consecutive_failures{0};
         uint64_t rejected{0};
         uint64_t restarts{0};
-        uint64_t readings{0}, last_ns{0}, advance_ns{0}, max_stall_ns{0};  // see ProviderCounts
+        uint64_t readings{0}, last_ns{0}, advance_ns{0}, max_stall_ns{0}, lost_ns{0};  // see ProviderCounts
         double last_j{0};
+        std::vector<std::string> domains;
         EnergyReading last_reading;
     };
     
@@ -255,7 +292,13 @@ private:
     std::atomic<uint64_t> rejected_readings_{0};
     std::atomic<int64_t> interval_ms_, interval_ms_min_, interval_ms_max_;
     std::atomic<uint64_t> interval_gen_{0};  // bumped on every interval change; wakes a sleeping sampler
-    std::atomic<int> affinity_cpus_{-1}, sampler_affinity_cpus_{-1};
+    std::atomic<int> affinity_cpus_{-1}, sampler_affinity_cpus_{-1}, sampler_cpu_{-1};
+    std::atomic<uint64_t> own_cpu_ns_{0};
+    std::map<std::string, std::string> sampler_warnings_;  // set at start, before the sampler thread exists
+    std::promise<int> sampler_tid_promise_;                // the sampler thread's tid, set by measurement_loop
+    int sampler_tid_{-1};
+    std::function<void()> periodic_;
+    std::chrono::milliseconds periodic_interval_{0};
 
     // Shutdown synchronization
     mutable std::mutex shutdown_mutex_;

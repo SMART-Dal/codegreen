@@ -63,9 +63,7 @@ Development build:
 ```
 
 This runs CMake configuration and builds:
-- `bin/codegreen`: Standalone NEMB binary
-- `lib/libcodegreen-nemb.so`: Shared library
-- `lib/libcodegreen-core.a`: Static core library
+- `lib/libcodegreen-nemb.so`: Shared library (the CLI is the Python `codegreen` entry point; no native binary is built)
 
 Manual build:
 ```bash
@@ -457,7 +455,7 @@ Enable debug logging:
 
 Use gdb for checkpoint issues:
 ```bash
-gdb --args ./bin/codegreen measure python test.py
+gdb --args python -m codegreen.cli.cli measure python test.py
 (gdb) break EnergyMeter::Impl::mark_checkpoint
 (gdb) run
 (gdb) print markers_
@@ -465,7 +463,7 @@ gdb --args ./bin/codegreen measure python test.py
 
 Profile with perf:
 ```bash
-perf record -g ./bin/codegreen measure python app.py
+perf record -g python -m codegreen.cli.cli measure python app.py
 perf report
 ```
 

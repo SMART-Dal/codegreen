@@ -129,12 +129,11 @@ CodeGreen measures the energy consumption of software from hardware energy count
 | Cross-validate against `perf` | [Energy Measurement](user-guide/energy-measurement.md) | [10 CodeGreen vs perf](examples/10_codegreen_vs_perf.md) |
 | Add a language or contribute | [Architecture](development/architecture.md) | [Contributing](development/contributing.md) |
 
-## What's new in 0.5.0
+## What's new in 0.6.0
 
-- Every `measure`, `run` and `project` result carries a `validity` verdict with reason codes, and the command exits 3 on an invalid measurement. See [Exit codes and measurement validity](user-guide/cli-reference.md#exit-codes-and-measurement-validity).
-- `--sensors` (and `measurement.default_sensors`) selects the providers that are summed; a total that mixes GPU and CPU energy is flagged `GPU_IN_TOTAL`.
-- Per-function energy replays every call: `inclusive_j`, `exclusive_j` and a per-function `quality` verdict. `project` percentages are shares of the attributed (exclusive) energy.
-- NEMB result block ABI 4: per-marker reading index, clamp flag, per-provider energy and sampler statistics.
+- `codegreen project` attributes energy from timed stack samples of the uninstrumented program by default (the sampled basis), with per-function dynamic and static energy, confidence intervals and concentration metrics; `--basis probe` and `--basis auto` add instrumented call counts where the probe overhead allows. See [Attribution model](user-guide/attribution-model.md).
+- `codegreen validate` runs ground-truth Python, Java and GPU programs through both bases and reports PASS, FAIL, UNINFORMATIVE or UNAVAILABLE per criterion. See [Validation](user-guide/validation.md).
+- Idle calibration per measurement configuration (`codegreen calibrate idle`), GPU kernel attribution, project profiling in a copy of the project, `--overhead-check`, and NEMB ABI 5 with per-provider validity.
 
 Earlier releases are described in the [Changelog](about/changelog.md).
 

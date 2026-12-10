@@ -18,6 +18,7 @@ Run: pytest tests/test_report_audit.py -v
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -54,21 +55,26 @@ def _run_session(name: str, fn, **kw) -> Dict:
 
 
 _CG_REPO = Path(__file__).resolve().parent.parent
+_CG = [sys.executable, "-m", "codegreen.cli.cli"]
+
+
+def _cg_env() -> Dict[str, str]:
+    """Environment of a codegreen subprocess run from this checkout (not the `codegreen` on PATH, which may be another install)."""
+    return {**os.environ, "PYTHONPATH": str(_CG_REPO) + os.pathsep + os.environ.get("PYTHONPATH", "")}
 
 
 def _plain(text: str) -> str:
     """CLI output without ANSI codes (typer forces Rich colour when GITHUB_ACTIONS or FORCE_COLOR is set) and with
     wrapped lines joined, so assertions do not depend on the terminal."""
-    import click
-    return " ".join(click.unstyle(text).split())
+    return " ".join(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).split())
 
 
 def _cli_run(*args: str, timeout: float = 60.0, cwd: str = str(_CG_REPO)) -> tuple:
     """Invoke `codegreen <args>`. Returns (parsed_json_or_None, stdout, stderr, rc).
     Defaults cwd to the codegreen repo root to keep the editable-install import
     chain working regardless of where pytest runs from."""
-    p = subprocess.run(["codegreen", *args], capture_output=True, text=True,
-                       timeout=timeout, cwd=cwd)
+    p = subprocess.run([*_CG, *args], capture_output=True, text=True,
+                       timeout=timeout, cwd=cwd, env=_cg_env())
     parsed = None
     try:
         parsed = json.loads(p.stdout)
@@ -1533,7 +1539,8 @@ class TestProjectReadback:
                 + "\n--- CODEGREEN_RESULT_END ---\n")
 
     def test_nemb_block_replays_nested_calls(self):
-        from codegreen.cli.cli import _nemb_checkpoint_events, _replay_checkpoint_events
+        from codegreen.cli.backends import _nemb_checkpoint_events
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _replay_checkpoint_events
         ids = {"function_enter_ns::f_1_1", "function_exit_ns::f_3_1", "function_enter_main_5_1", "function_exit_main_9_1"}
         block = self._nemb_block([
             ("enter:main:function_enter_main_5_1#inv_1_t7", 100, 1.0),
@@ -1550,7 +1557,7 @@ class TestProjectReadback:
         assert func["main"] == {"inclusive_uj": 5_000_000, "exclusive_uj": 2_000_000, "time_ns": 300, "calls": 1}
 
     def test_threads_replay_on_separate_stacks(self):
-        from codegreen.cli.cli import _replay_checkpoint_events
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _replay_checkpoint_events
         events = [("enter", "f", "a", 0, 0, "1"), ("enter", "f", "a", 5, 10, "2"),
                   ("exit", "f", "b", 10, 40, "1"), ("exit", "f", "b", 20, 70, "2")]
         func = {}
@@ -1558,16 +1565,18 @@ class TestProjectReadback:
         assert func["f"]["calls"] == 2 and func["f"]["inclusive_uj"] == 100
 
     def test_stderr_sum_and_event_formats(self, tmp_path):
-        from codegreen.cli.cli import _stderr_checkpoint_events, _replay_checkpoint_events
+        from codegreen.cli.project import _stderr_checkpoint_events
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _replay_checkpoint_events
         f = tmp_path / "cp.txt"
-        f.write_text("noise\nCG_CP_SUM|1|g|4|40|30|400\nCG_CP|enter|h|x|0|0|1\nCG_CP|exit|h|y|9|7|1\n")
+        from test_instrumentation import _cp_sum
+        f.write_text(f"noise\nCG_CP_SUM|{json.dumps(_cp_sum('g', 4, 40, 30, 400))}\nCG_CP|enter|h|x|0|0|1\nCG_CP|exit|h|y|9|7|1\n")
         func = {}
         _replay_checkpoint_events(_stderr_checkpoint_events(str(f), func), func)
         assert func["g"] == {"inclusive_uj": 40, "exclusive_uj": 30, "time_ns": 400, "calls": 4}
         assert func["h"]["inclusive_uj"] == 7 and func["h"]["calls"] == 1
 
     def test_marker_without_invocation_suffix_fails_loud(self):
-        from codegreen.cli.cli import _nemb_checkpoint_events
+        from codegreen.cli.backends import _nemb_checkpoint_events
         with pytest.raises(ValueError, match="invocation suffix"):
             _nemb_checkpoint_events(self._nemb_block([("enter:f:id", 1, 0.0)]), set())
 
@@ -1646,7 +1655,7 @@ class TestDeviceSync:
         assert r.returncode != 0 and "supported: ['cuda']" in r.stderr
 
     def test_sync_count_sums_runtime_blocks(self):
-        from codegreen.cli.cli import _device_sync_count
+        from codegreen.cli.backends import _device_sync_count
         blk = lambda d: ("--- CODEGREEN_RESULT_START ---\n" + json.dumps(d) + "\n--- CODEGREEN_RESULT_END ---\n")
         assert _device_sync_count("x\n" + blk({"measurements": []}) + blk({"device_sync": {"mode": "cuda", "syncs": 6}})) == 6
         assert _device_sync_count("no blocks") == 0
@@ -1660,17 +1669,35 @@ class TestDeviceSync:
         assert "--sync-device" in out and "--min-attribution-pct" in out
         (tmp_path / "w.py").write_text("def work(n):\n    return sum(i * i for i in range(n))\n\n\nwork(1000)\n")
         run = lambda *extra: subprocess.run(
-            ["codegreen", "project", "python", str(tmp_path), "--source-glob", "w.py", "--run-cmd", "python3 w.py",
-             "--json", *extra], capture_output=True, text=True, timeout=120)
+            [*_CG, "project", "python", str(tmp_path), "--source-glob", "w.py", "--run-cmd", "python3 w.py",
+             "--json", *extra], capture_output=True, text=True, timeout=120, env=_cg_env())
         bad = run("--sync-device", "mps")
         assert bad.returncode == 1 and "unsupported for python" in bad.stdout
-        no_cuda = run("--sync-device", "cuda")
+        assert "synchronises at probes" in run("--sync-device", "cuda").stdout
+        no_cuda = run("--basis", "probe", "--sync-device", "cuda")
         assert no_cuda.returncode == 1 and "no device synchronisation ran" in no_cuda.stdout
         low = json.loads(run("--min-attribution-pct", "100.1").stdout)
         assert low["attribution_warning"]["code"] == "LOW_ATTRIBUTION" and low["runs"][0]["attribution_warning"]
         assert low["attribution_pct"] == low["runs"][0]["attribution_pct"] and low["sync_device"] == ""
         ok = json.loads(run("--min-attribution-pct", "0").stdout)
         assert ok["attribution_warning"] is None
+
+
+def test_project_never_writes_the_original_and_keeps_no_copy(tmp_path, fake_sampled, monkeypatch):
+    """The project is instrumented in a copy that is removed afterwards; the original (and its git state) is untouched."""
+    import subprocess
+    from typer.testing import CliRunner
+    import codegreen.cli.cli as cli
+    from codegreen.cli import backends, project
+    (tmp_path / "w.py").write_text("def main():\n    return 1\n\n\nmain()\n")
+    before = {p.name: p.read_text() for p in tmp_path.iterdir()}
+    seen = []
+    fake_sampled([[("w.py", "main", 1)]])
+    monkeypatch.setattr(backends._NEMBBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(project, "make_copy", (real := project.make_copy) and (lambda *a: seen.append(real(*a)) or seen[-1]))
+    r = CliRunner().invoke(cli.app, ["project", "python", str(tmp_path), "--run-cmd", "true", "--json"])
+    assert r.exit_code == 0 and {p.name: p.read_text() for p in tmp_path.iterdir()} == before, r.output
+    assert len(seen) == 1 and seen[0] != tmp_path and not seen[0].exists()
 
 
 class TestJavaAggregateFile:
@@ -1693,55 +1720,22 @@ class TestJavaAggregateFile:
             "{ for (int i = 0; i < 1000; i++) f(i); } }")
         subprocess.run([javac, "-d", str(tmp_path), str(rt / "CodeGreenStandaloneRuntime.java"),
                         str(tmp_path / "T.java")], check=True)
-        env = {**os.environ, "CG_CP_CHECKPOINT_FILE": str(tmp_path / "sum")}
+        from test_instrumentation import _java_rapl_env
+        env = {**os.environ, **_java_rapl_env(), "CG_CP_CHECKPOINT_FILE": str(tmp_path / "sum")}
         dom = tmp_path / "rapl" / "intel-rapl:0"
         dom.mkdir(parents=True)
         for name, text in (("name", "package-0"), ("energy_uj", "0"), ("max_energy_range_uj", "1000000")):
             (dom / name).write_text(text + "\n")
         for _ in range(2):
-            r = subprocess.run(["java", f"-Dcodegreen.rapl.root={tmp_path / 'rapl'}", "-Dcodegreen.rapl.zone=intel-rapl:\\d+",
-                                "-Dcodegreen.rapl.superset=psys", "-Dcodegreen.rapl.disjoint=dram", "-Dcodegreen.rapl.poll_us=1000", "-cp", str(tmp_path), "T"],
+            r = subprocess.run(["java", f"-Dcodegreen.rapl.root={tmp_path / 'rapl'}", "-cp", str(tmp_path), "T"],
                                env=env, capture_output=True, text=True, check=True)
             assert r.stderr == ""
         lines = (tmp_path / "sum").read_text().splitlines()
         sums = [line for line in lines if line.startswith("CG_CP_SUM|")]
         metas = [json.loads(line.split("|", 1)[1]) for line in lines if line.startswith("CG_CP_META|")]
-        assert len(sums) == 2 and all("|T.f|1000|" in line for line in sums) and len(lines) == 4
-        assert len(metas) == 2 and all(m["interval_ms"] == 1.0 and m["marker_reads"] == "last_poll" for m in metas)
-
-
-def test_project_restores_sources_after_an_interrupted_run(tmp_path):
-    """A run killed mid-profiling (SIGKILL: no `finally`) left sources
-    instrumented; the next run restores them from .codegreen_backup/ and
-    removes the injected runtime, with or without git."""
-    import json
-    import subprocess
-    src = tmp_path / "work.py"
-    original = "def spin(n):\n    return sum(i * i for i in range(n))\n\n\nif __name__ == '__main__':\n    spin(10)\n"
-    src.write_text("# instrumented\n" + original)
-    (tmp_path / "codegreen_runtime.py").write_text("# injected")
-    backup = tmp_path / ".codegreen_backup"
-    backup.mkdir()
-    (backup / "0.orig").write_text(original)
-    (backup / "manifest.json").write_text(json.dumps({str(src): "0.orig"}))
-    (backup / "runtime.json").write_text(json.dumps([str(tmp_path / "codegreen_runtime.py")]))
-    subprocess.run(["codegreen", "project", "python", str(tmp_path), "--source-glob", "work.py", "--run-cmd", "true"],
-                   cwd=tmp_path, capture_output=True, text=True, timeout=120)
-    assert src.read_text() == original
-    assert not backup.exists() and not (tmp_path / "codegreen_runtime.py").exists()
-
-
-def test_injected_python_runtime_leaves_no_bytecode_cache(tmp_path):
-    """Importing the injected runtime writes __pycache__/codegreen_runtime.*.pyc;
-    it outlived the .py and a KernelBench campaign stopped on it as residue."""
-    from codegreen.cli.cli import _remove_injected
-    rt = tmp_path / "codegreen_runtime.py"
-    rt.write_text("x = 1\n")
-    (tmp_path / "__pycache__").mkdir()
-    (tmp_path / "__pycache__" / "codegreen_runtime.cpython-313.pyc").write_bytes(b"x")
-    (tmp_path / "__pycache__" / "solution.cpython-313.pyc").write_bytes(b"x")
-    _remove_injected(rt)
-    assert not rt.exists() and [p.name for p in (tmp_path / "__pycache__").iterdir()] == ["solution.cpython-313.pyc"]
+        recs = [json.loads(line.split("|", 1)[1]) for line in sums]
+        assert len(recs) == 2 and all(r["name"] == "T.f" and r["calls"] == 1000 for r in recs) and len(lines) == 4
+        assert len(metas) == 2 and all(m["marker_reads"] == "last_poll" and m["calibration"]["enabled"] for m in metas)
 
 
 def test_project_command_keeps_its_signature():
@@ -1785,7 +1779,8 @@ def test_project_fails_up_front_without_the_native_backend(tmp_path, monkeypatch
     the workload and then report 'No checkpoint records captured'."""
     from typer.testing import CliRunner
     import codegreen.cli.cli as cli
-    monkeypatch.setattr(cli._NEMBBackend, "is_available", lambda self: False)
+    from codegreen.cli import backends
+    monkeypatch.setattr(backends._NEMBBackend, "is_available", lambda self: False)
     (tmp_path / "p.py").write_text("print(1)\n")
     r = CliRunner().invoke(cli.app, ["project", "python", str(tmp_path), "--run-cmd", "python p.py"])
     assert r.exit_code == 1 and "NEMB native measurement library" in _plain(r.output)
@@ -1822,7 +1817,7 @@ def test_init_merges_detected_providers_into_the_user_config_on_every_environmen
         assert r.exit_code == 0, r.output
         assert rt._config_path() == tmp_path / ".codegreen" / "config.json"
         assert rt.load_config()["initialization"]["environment_type"] == env
-        assert rt.providers_env(None, rt._measurement_cfg()) == "intel_rapl"
+        assert rt.providers_env(None, rt._measurement_cfg()) is None and rt._measurement_cfg()["default_sensors"] == "auto"
     assert bundled.read_text() == before
 
 
@@ -1831,24 +1826,25 @@ def test_init_enables_the_providers_nemb_initializes(monkeypatch):
     and listed amd_cpu in default_sensors; that strict selection then passed only because intel_rapl reads the same
     counter. Each provider is now probed alone by NEMB and reported with its own reason."""
     import codegreen.cli.cli as cli
+    from codegreen.cli import backends
     outcome = {"intel_rapl": ("initialized", ""), "amd_rapl": ("unavailable", "amd_rapl: /dev/cpu/0/msr: Permission denied"),
                "nvidia_gpu": ("initialized", "")}
-    monkeypatch.setattr(cli._NEMBBackend, "_load", lambda self: True)
-    monkeypatch.setattr(cli._NEMBBackend, "provider_status", lambda self, sel: (
+    monkeypatch.setattr(backends._NEMBBackend, "_load", lambda self: True)
+    monkeypatch.setattr(backends._NEMBBackend, "provider_status", lambda self, sel: (
         {"providers": [{"name": sel, "status": outcome[sel][0], "counter_group": "", "detail": outcome[sel][1]}], "error": None}
         if sel in outcome else {"providers": [], "error": f"CODEGREEN_PROVIDERS: unknown provider '{sel}'"}))
     sensors = cli.detect_hardware_sensors()
     assert sensors["amd_rapl"] == {"available": False, "details": "amd_rapl: /dev/cpu/0/msr: Permission denied"}
     assert sensors["amd_gpu"] == {"available": False, "details": "CODEGREEN_PROVIDERS: unknown provider 'amd_gpu'"}
     entries = cli.generate_optimized_config({"type": "personal"}, sensors)["measurement"]
-    assert entries["default_sensors"] == ["rapl", "nvidia"] and not entries["nemb"]["providers"]["amd_rapl"]["enabled"]
+    assert "default_sensors" not in entries and entries["nemb"]["providers"] == {"intel_rapl": {"enabled": True}, "nvidia_gpu": {"enabled": True}}
 
 
 @pytest.mark.needs_energy
 def test_nemb_reports_each_selected_provider():
     """Every provider named in a selection is accounted for; a provider whose counter group another reads names it."""
-    import codegreen.cli.cli as cli
-    st = cli._NEMBBackend().provider_status("intel_rapl|amd_rapl,amd_rapl")
+    from codegreen.cli import backends
+    st = backends._NEMBBackend().provider_status("intel_rapl|amd_rapl,amd_rapl")
     assert [p["name"] for p in st["providers"]] == ["intel_rapl", "amd_rapl", "amd_rapl"]
     used = next(p["name"] for p in st["providers"][:2] if p["status"] == "initialized")
     assert st["providers"][2]["status"] == "counter_already_read" and st["providers"][2]["detail"] == used
@@ -1875,13 +1871,13 @@ def test_measure_output_file_is_the_json_report_with_the_verdict(tmp_path, monke
     """`measure -o` wrote a raw schema with measurement.success true on an invalid run, so a consumer of the file
     used invalid joules; the file must be the --json document, verdict included, with or without --json."""
     from typer.testing import CliRunner
-    import codegreen.cli.cli as cli
+    from codegreen.cli import cli, run_measure
     validity = {"status": "invalid", "reasons": ["TOTAL_BELOW_RESOLUTION"],
-                "detail": {"TOTAL_BELOW_RESOLUTION": "root window spans 0 reading(s) < 2"}, "warnings": {}}
+                "detail": {"TOTAL_BELOW_RESOLUTION": "the window holds 0.7 update(s) of intel_rapl (< 5 for a headline provider)"}, "warnings": {}}
     fake = {"success": True, "output": "", "error": None, "returncode": 0, "sampler": _vsampler(), "validity": validity,
             "checkpoints": [_vcp("enter:main:p", 0, 1.0, 1), _vcp("exit:main:p", 7_000_000, 1.5, 1)]}
-    monkeypatch.setattr(cli, "_should_run_actual_measurement", lambda: True)
-    monkeypatch.setattr(cli, "_run_energy_measurement", lambda *a, **k: fake)
+    monkeypatch.setattr(run_measure, "_should_run_actual_measurement", lambda: True)
+    monkeypatch.setattr(run_measure, "_run_energy_measurement", lambda *a, **k: fake)
     script = tmp_path / "w.py"
     script.write_text("def f():\n    return 1\n\n\nf()\n")
     docs = []
@@ -1910,16 +1906,20 @@ def _jprov(name: str = "intel_rapl", hw: str = "cpu", source: str = "counter", m
 
 def _vprov(name: str = "intel_rapl", hw: str = "cpu", source: str = "counter", ms: float = 1.0, **kw) -> Dict:
     return {**_jprov(name, hw, source, ms), "boundary_held": 0, "boundary_held_max_ns": 0, "counter_check": {},
-            "readings": 50, "last_ns": 500_000_000, "max_stall_ns": 0, **kw}
+            "readings": 50, "last_ns": 500_000_000, "max_stall_ns": 0, "lost": False, "lost_ns": 0,
+            "domains": ["package-0"] if hw == "cpu" else [f"{hw}0"], **kw}
 
 
 def _vsampler(**kw) -> Dict:
-    """An ABI 4 sampler block (wire contract: providers objects, marker_reads, interval range, failed_reads)."""
+    """An ABI 5 sampler block (wire contract: providers objects, marker_reads, interval range, failed_reads, gaps, registry)."""
     return {"interval_ms": 10, "interval_ms_min": 10, "interval_ms_max": 10, "buffer_capacity": 100000,
             "readings": 50, "wrapped": False, "rejected_readings": 0, "failed_reads": 0, "first_ns": 0,
             "last_ns": 500_000_000, "median_gap_ns": 10_000_000, "max_gap_ns": 12_000_000, "affinity_cpus": 8,
             "sampler_affinity_cpus": 8, "providers": [_vprov()], "marker_reads": "interpolated",
-            "config_path": "config.json", "dropped_checkpoints": 0, **kw}
+            "config_path": "config.json", "dropped_checkpoints": 0, "partial_readings": 0, "sampler_cpu": None, "warnings": {},
+            "gap_threshold_ns": 20_000_000, "gaps_over_threshold": 0, "gap_indices": [],
+            "gap_hist": {"edges_ns": [40_000_000, 80_000_000, 160_000_000], "counts": [0, 0, 0, 0]},
+            "registry": {"mechanism": "abstract_socket", "shared": True, "dir": ""}, "concurrent_sessions": [], **kw}
 
 
 class TestValidity:
@@ -1927,8 +1927,8 @@ class TestValidity:
 
     @staticmethod
     def _check(cps=None, sampler=None, run=None, cfg=None):
-        from codegreen.cli.cli import measurement_validity, _measurement_cfg
-        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 400_000_000, 9.0, 41)] if cps is None else cps
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import measurement_validity, _measurement_cfg
+        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 1_000_000_000, 9.0, 41)] if cps is None else cps
         return measurement_validity(cps, _vsampler() if sampler is None else sampler, run or {},
                                     cfg or _measurement_cfg())
 
@@ -1964,15 +1964,16 @@ class TestValidity:
         assert v["status"] == "valid" and list(v["warnings"]) == [code]
 
     def test_text_verdict_shows_status_reasons_and_warnings(self):
-        from codegreen.cli import cli
-        with cli.console.capture() as cap:
-            cli._print_validity(cli._validity({"ZERO_ENERGY": "root window measured 0 J"}, {"GPU_IN_TOTAL": "sums ['gpu']"}))
-            cli._print_validity(cli._validity({}))
+        from codegreen.cli import common
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _validity
+        with common.console.capture() as cap:
+            common._print_validity(_validity({"ZERO_ENERGY": "root window measured 0 J"}, {"GPU_IN_TOTAL": "sums ['gpu']"}))
+            common._print_validity(_validity({}))
         assert cap.get().splitlines() == ["invalid_measurement: ZERO_ENERGY", "  ZERO_ENERGY: root window measured 0 J",
                                           "  WARNING GPU_IN_TOTAL: sums ['gpu']", "Validity: valid"]
 
     def test_run_validity_reads_boundary_source(self):
-        from codegreen.cli.cli import run_validity, _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import run_validity, _measurement_cfg
         gpu = _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0)
         v = run_validity([5.0], 2.0, _vsampler(providers=[gpu]), _measurement_cfg())
         assert v["status"] == "valid" and list(v["warnings"]) == ["RUN_POWER_INTEGRATED"]
@@ -1983,7 +1984,7 @@ class TestValidity:
     @pytest.mark.parametrize("span_ns,warned", [(99_000_000, False), (100_000_000, False), (100_000_001, True)])
     def test_boundary_holds_warn_only_beyond_the_update_interval(self, span_ns, warned):
         """run --repeat chains stop/start within one counter period: those holds stay within the resolution."""
-        from codegreen.cli.cli import run_validity, _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import run_validity, _measurement_cfg
         gpu = _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, boundary_source="counter", boundary_held=9,
                      boundary_held_max_ns=span_ns)
         v = run_validity([5.0], 2.0, _vsampler(providers=[gpu]), _measurement_cfg())
@@ -1998,7 +1999,7 @@ class TestValidity:
         (110.0, 1.0, 4, []),
     ])
     def test_counter_integral_divergence(self, counter_j, span_s, reads, reasons):
-        from codegreen.cli.cli import run_validity, _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import run_validity, _measurement_cfg
         k = {"gpu0": {"counter_j": counter_j, "integral_j": 136.5, "span_ns": int(span_s * 1e9), "reads": reads}}
         gpu = _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, boundary_source="counter", counter_check=k)
         v = run_validity([45.0] * 3, 2.0, _vsampler(providers=[gpu]), _measurement_cfg())
@@ -2016,7 +2017,7 @@ class TestValidity:
         ({"last_ns": 500_000_000 - 1_000_000_001}, True),    # no successful read since then while the CPU kept reading
     ])
     def test_provider_stalled(self, gpu_kw, lost):
-        from codegreen.cli.cli import run_validity, _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import run_validity, _measurement_cfg
         sampler = _vsampler(providers=[_vprov(), _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, **gpu_kw)])
         assert ("PROVIDER_STALLED" in self._check(sampler=sampler)["reasons"]) == lost
         assert ("PROVIDER_STALLED" in run_validity([5.0], 2.0, sampler, _measurement_cfg())["reasons"]) == lost
@@ -2032,7 +2033,7 @@ class TestValidity:
         assert k == {"gpu0": {"counter_j": 1.0, "integral_j": 2.0, "span_ns": 3, "reads": 2}}
 
     def test_gap_policy_is_config(self):
-        from codegreen.cli.cli import _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _measurement_cfg
         cfg = _measurement_cfg()
         cfg["gap_policy"] = {**cfg["gap_policy"], "interpolated": {**cfg["gap_policy"]["interpolated"], "severity": "warning"}}
         v = self._check(sampler=_vsampler(max_gap_ns=400_000_000), cfg=cfg)
@@ -2041,8 +2042,9 @@ class TestValidity:
             self._check(sampler=_vsampler(marker_reads="unknown"))
 
     def test_runtime_embeds_validity_and_cli_adds_process_reasons(self, tmp_path):
-        from codegreen.cli.cli import _run_energy_measurement, Language
-        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 9, 9.0, 41)]
+        from codegreen.cli.run_measure import _run_energy_measurement
+        from codegreen.cli.common import Language
+        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 1_000_000_000, 9.0, 41)]
         embedded = {"measurements": cps, "sampler": _vsampler(), "validity": {
             "status": "invalid", "reasons": ["ZERO_ENERGY"], "detail": {"ZERO_ENERGY": "x"}, "warnings": {"W": "y"}}}
         (tmp_path / "w.py").write_text(f"print('--- CODEGREEN_RESULT_START ---'); print({json.dumps(json.dumps(embedded))}); "
@@ -2052,7 +2054,7 @@ class TestValidity:
 
     def test_atexit_payload_carries_validity(self, tmp_path):
         rt_dir = Path(codegreen.__file__).parent / "instrumentation" / "language_runtimes" / "python"
-        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 9, 1.0, 41)]
+        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 1_000_000_000, 1.0, 41)]
         (tmp_path / "w.py").write_text(
             "import atexit, types\nimport codegreen_runtime as rt\n"
             f"final = {{'measurements': {cps!r}, 'sampler': {_vsampler()!r}}}\n"
@@ -2060,7 +2062,7 @@ class TestValidity:
             "atexit.register(rt._report_at_exit)\n")
         r = subprocess.run([sys.executable, "w.py"], cwd=tmp_path, capture_output=True, text=True, timeout=60,
                            env={**os.environ, "PYTHONPATH": str(rt_dir)})
-        from codegreen.cli.cli import _nemb_result_block
+        from codegreen.cli.backends import _nemb_result_block
         assert r.returncode == 0, r.stderr
         assert _nemb_result_block(r.stdout)["validity"]["reasons"] == ["ZERO_ENERGY"]
 
@@ -2076,7 +2078,7 @@ class TestValidity:
             rt._measurement_cfg()
 
     def test_sensor_selection_builds_provider_alternatives(self):
-        from codegreen.cli.cli import _measurement_cfg, providers_env
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _measurement_cfg, providers_env
         cfg = _measurement_cfg()
         assert providers_env(None, cfg) is None and providers_env(["rapl", "nvidia"], cfg) == "intel_rapl|amd_rapl,nvidia_gpu"
         cfg["nemb_providers"] = {**cfg["nemb_providers"], "amd_rapl": {"enabled": False}}
@@ -2088,36 +2090,37 @@ class TestValidity:
             providers_env(["amd_cpu"], cfg)
 
     @pytest.mark.parametrize("cps,code", [
-        ([_vcp("enter:main:E", 0, 1.0, 0, "before_first"), _vcp("exit:main:X", 9, 9.0, 41)], "MARKER_CLAMPED"),
-        ([_vcp("enter:main:E", 0, 1.0, 40), _vcp("exit:main:X", 9, 9.0, 41)], "TOTAL_BELOW_RESOLUTION"),
-        ([_vcp("enter:main:E", 0, 5.0, 1), _vcp("exit:main:X", 9, 5.0, 41)], "ZERO_ENERGY"),
-        ([_vcp("enter:main:E", 0, 5.0, 1), _vcp("enter:f:F", 5, 6.0, 9), _vcp("exit:main:X", 9, 4.0, 41)],
+        ([_vcp("enter:main:E", 0, 1.0, 0, "before_first"), _vcp("exit:main:X", 1_000_000_000, 9.0, 41)], "MARKER_CLAMPED"),
+        ([_vcp("enter:main:E", 0, 1.0, 40), _vcp("exit:main:X", 40_000_000, 9.0, 41)], "TOTAL_BELOW_RESOLUTION"),
+        ([_vcp("enter:main:E", 0, 5.0, 1), _vcp("exit:main:X", 1_000_000_000, 5.0, 41)], "ZERO_ENERGY"),
+        ([_vcp("enter:main:E", 0, 5.0, 1), _vcp("enter:f:F", 5, 6.0, 9), _vcp("exit:main:X", 1_000_000_000, 4.0, 41)],
          "NEGATIVE_ENERGY"),
     ])
     def test_marker_reasons(self, cps, code):
         assert self._check(cps=cps)["reasons"] == [code]
 
     def test_stale_library_and_incomplete_runs(self):
-        from codegreen.cli.cli import measurement_validity, _measurement_cfg
-        cfg, cps = _measurement_cfg(), [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 9, 9.0, 41)]
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import measurement_validity, _measurement_cfg
+        cfg, cps = _measurement_cfg(), [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 1_000_000_000, 9.0, 41)]
         assert measurement_validity(cps, None, {}, cfg)["reasons"] == ["STALE_LIBRARY"]
         assert measurement_validity([], None, {}, cfg)["reasons"] == ["INCOMPLETE_NO_CHECKPOINTS"]
         assert self._check(run={"timed_out": True, "timeout_s": 5, "returncode": -15})["reasons"] == [
             "INCOMPLETE_TIMEOUT"]
         assert self._check(run={"returncode": 1, "failure": "boom"})["detail"] == {"INCOMPLETE_CRASH": "exit 1: boom"}
-        v = measurement_validity([], _vsampler(readings=0), {"init_failed": "NEMB init failed: x"}, cfg)
+        v = measurement_validity([], _vsampler(readings=0, last_ns=0), {"init_failed": "NEMB init failed: x"}, cfg)
         assert v["reasons"] == ["NEMB_INIT_FAILED", "INCOMPLETE_NO_CHECKPOINTS", "TOTAL_BELOW_RESOLUTION"]
 
     def test_java_meta_records_become_one_sampler(self, tmp_path):
-        from codegreen.cli.cli import (_stderr_checkpoint_events, _replay_checkpoint_events, _poller_sampler,
-                                       measurement_validity, _measurement_cfg)
+        from codegreen.cli.project import _stderr_checkpoint_events
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _replay_checkpoint_events, _poller_sampler, measurement_validity, _measurement_cfg
+        from test_instrumentation import _cp_sum
 
         def meta(readings, last, gap, failed=0, cpus=4, ms=1.0):
             return {"marker_reads": "last_poll", "interval_ms": 1.0, "readings": readings, "failed_reads": failed,
                     "first_ns": 0, "last_ns": last, "max_gap_ns": gap, "affinity_cpus": cpus,
                     "sampler_affinity_cpus": cpus, "providers": [_jprov(ms=ms)]}
         f = tmp_path / "sum"
-        f.write_text(f"CG_CP_META|{json.dumps(meta(1001, 1_100_000_000, 2_000_000))}\nCG_CP_SUM|1|g|4|40|30|400\n"
+        f.write_text(f"CG_CP_META|{json.dumps(meta(1001, 1_100_000_000, 2_000_000))}\nCG_CP_SUM|{json.dumps(_cp_sum('g', 4, 40, 30, 400))}\n"
                      f"CG_CP_META|{json.dumps(meta(11, 10_000_000, 9_000_000, cpus=5, ms=2.0))}\n")
         func, records = {}, []
         _replay_checkpoint_events(_stderr_checkpoint_events(str(f), func, records), func)
@@ -2131,14 +2134,14 @@ class TestValidity:
             (1012, 1_100_000_000, None)
         v = measurement_validity(None, s, {}, _measurement_cfg())
         assert v["status"] == "valid" and list(v["warnings"]) == ["SAMPLER_GAP"]
-        v = measurement_validity(None, _poller_sampler([meta(5, 4_000_000, 1_000_000, failed=1)]), {}, _measurement_cfg())
+        v = measurement_validity(None, _poller_sampler([meta(7, 6_000_000, 1_000_000, failed=1)]), {}, _measurement_cfg())
         assert v["reasons"] == ["PROVIDER_READ_FAILED"]
         assert measurement_validity(None, None, {}, _measurement_cfg())["reasons"] == ["STALE_LIBRARY"]
         with pytest.raises(ValueError, match="different periods"):
             _poller_sampler([meta(2, 1, 1), {**meta(2, 1, 1), "interval_ms": 2.0}])
 
     def test_function_quality_vocabulary(self):
-        from codegreen.cli.cli import function_quality, resolution_ns, _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import function_quality, resolution_ns, _measurement_cfg
         cfg, res = _measurement_cfg(), resolution_ns(_vsampler())
         assert res == 10e6 and resolution_ns(_vsampler(), boundary=True) == 1e6
         assert resolution_ns(_vsampler(providers=[_vprov(ms=0)]), boundary=True) == 10e6  # 0: update period unknown
@@ -2159,7 +2162,7 @@ class TestValidity:
 
     def test_replay_partitions_the_root_and_reports_quality(self):
         import types
-        from codegreen.cli.cli import _build_comprehensive_json
+        from codegreen.cli.run_measure import _build_comprehensive_json
         pts = [types.SimpleNamespace(id=i, type="function_enter", name=i, line=1, column=0, context="",
                                      insertion_mode="before") for i in ("E", "X", "F", "G")]
         cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("enter:f:F", 10, 2.0, 5), _vcp("enter:f:F", 20, 3.0, 5),
@@ -2177,7 +2180,7 @@ class TestValidity:
         assert out["summary"]["wall_time_s"] == 50 / 1e9 and out["sampler"]["readings"] == 50
 
     def test_threads_count_every_call(self):
-        from codegreen.cli.cli import _checkpoint_events, _replay_checkpoint_events
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _checkpoint_events, _replay_checkpoint_events
         cps = [_vcp("enter:w:E", 0, 0.0, 1, tid="1"), _vcp("enter:w:E", 1, 0.0, 1, tid="2"),
                _vcp("exit:w:X", 30, 3.0, 4, tid="1"), _vcp("exit:w:X", 40, 4.0, 5, tid="2")]
         func = {}
@@ -2191,7 +2194,9 @@ class TestValidity:
         ("import os\nprint('NEMB init failed: x', os.environ['CODEGREEN_PROVIDERS'])\n", 30, "NEMB_INIT_FAILED"),
     ])
     def test_run_outcome_maps_to_incomplete_codes(self, tmp_path, body, timeout, code):
-        from codegreen.cli.cli import _run_energy_measurement, Language, SensorType
+        from codegreen.cli.run_measure import _run_energy_measurement
+        from codegreen.cli.common import Language
+        from codegreen.cli.backends import SensorType
         (tmp_path / "w.py").write_text(body)
         r = _run_energy_measurement(tmp_path / "w.py", Language.python, [SensorType.rapl], False, timeout, None, True)
         assert code in r["validity"]["reasons"] and "INCOMPLETE_NO_CHECKPOINTS" in r["validity"]["reasons"]
@@ -2199,8 +2204,9 @@ class TestValidity:
             assert "intel_rapl|amd_rapl" in r["output"]
 
     def test_valid_block_passes_and_largest_block_wins(self, tmp_path):
-        from codegreen.cli.cli import _run_energy_measurement, Language
-        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 9, 9.0, 41)]
+        from codegreen.cli.run_measure import _run_energy_measurement
+        from codegreen.cli.common import Language
+        cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", 1_000_000_000, 9.0, 41)]
         def blk(d):
             return (f"print('--- CODEGREEN_RESULT_START ---'); print({json.dumps(json.dumps(d))}); "
                     f"print('--- CODEGREEN_RESULT_END ---')\n")
@@ -2222,15 +2228,16 @@ class TestValidity:
     def test_run_command_validity(self, monkeypatch, pairs, code, exit_code):
         from typer.testing import CliRunner
         import codegreen.cli.cli as cli
+        from codegreen.cli import backends, run_measure
         it = iter(pairs)
 
-        class Fake(cli._EnergyBackend):
+        class Fake(backends._EnergyBackend):
             name = "fake"
             def is_available(self): return True
             def measure(self, command, timeout=None): return next(it)
             def sampler(self): return _vsampler()
 
-        monkeypatch.setattr(cli, "_get_energy_backend", lambda: Fake())
+        monkeypatch.setattr(run_measure, "_get_energy_backend", lambda: Fake())
         r = CliRunner().invoke(cli.app, ["run", "--json", "--no-validate", "-n", "3", "-w", "0", "--", "true"])
         out = json.loads(r.stdout)
         assert r.exit_code == exit_code and out["validity"]["reasons"] == ([code] if code else [])
@@ -2239,14 +2246,45 @@ class TestValidity:
         assert (out.get("error") == f"invalid_measurement: {code}") if code else "error" not in out
         assert out["runs"]["energies_j"] == [e for e, _ in pairs] and len(out["runs"]["status"]) == 3
 
+    def test_run_excludes_a_provider_lost_in_any_repetition_from_every_repetition(self, monkeypatch):
+        from typer.testing import CliRunner
+        import codegreen.cli.cli as cli
+        from codegreen.cli import backends, run_measure
+        runs = [(6.0, {"package-0": 5.0, "gpu0": 1.0}, {"intel_rapl": 5.0, "nvidia_gpu": 1.0}),
+                (5.0, {"package-0": 5.0}, {"intel_rapl": 5.0, "nvidia_gpu": None}),  # the GPU failed at a boundary of this run only
+                (6.2, {"package-0": 5.2, "gpu0": 1.0}, {"intel_rapl": 5.2, "nvidia_gpu": 1.0})]
+        it = iter(runs)
+
+        class Fake(backends._EnergyBackend):
+            name = "fake"
+            def is_available(self): return True
+            def measure(self, command, timeout=None):
+                self.last = next(it)
+                return self.last[0], 0.5
+            def get_last_domain_breakdown(self): return self.last[1]
+            def get_last_lost_domains(self): return [] if self.last[2]["nvidia_gpu"] is not None else ["gpu0"]
+            def get_last_provider_energy(self):
+                return {"intel_rapl": {"energy_j": self.last[2]["intel_rapl"], "domains": ["package-0"]},
+                        "nvidia_gpu": {"energy_j": self.last[2]["nvidia_gpu"], "domains": ["gpu0"]}}
+            def sampler(self): return _vsampler()
+
+        monkeypatch.setattr(run_measure, "_get_energy_backend", lambda: Fake())
+        r = CliRunner().invoke(cli.app, ["run", "--json", "--no-validate", "-n", "3", "-w", "0", "--", "true"])
+        out = json.loads(r.stdout)
+        assert r.exit_code == 0 and out["runs"]["energies_j"] == [5.0, 5.0, 5.2]  # every run sums the same providers
+        assert "PROVIDER_LOST" in out["validity"]["warnings"] and "gpu0" in out["validity"]["warnings"]["PROVIDER_LOST"]
+        assert out["runs"]["lost_domains"] == [[], ["gpu0"], []] and out["excluded_domains"] == ["gpu0"]
+        assert set(out["domains"]) == {"package-0"}
+
     def test_run_stats_are_raw_and_filtering_is_an_opt_in_side_block(self, monkeypatch, tmp_path):
         """energy_j.mean was IQR-filtered while its min/max and the domains covered every run, and domains_power_w
         divided all-run domain joules by the filtered mean duration; every field now has one definition."""
         from typer.testing import CliRunner
         import codegreen.cli.cli as cli
+        from codegreen.cli import backends, run_measure
         pairs = [(5.0, 1.0), (5.1, 1.1), (4.9, 0.9), (5.0, 1.0), (50.0, 2.0)]
 
-        class Fake(cli._EnergyBackend):
+        class Fake(backends._EnergyBackend):
             name = "fake"
             def is_available(self): return True
             def measure(self, command, timeout=None):
@@ -2263,7 +2301,7 @@ class TestValidity:
             return json.loads(r.stdout)
 
         seen = []
-        monkeypatch.setattr(cli, "_get_energy_backend", lambda: Fake())
+        monkeypatch.setattr(run_measure, "_get_energy_backend", lambda: Fake())
         out = run("none")
         assert "filtered" not in out and out["meta"]["outlier_method"] == "none"
         assert out["energy_j"]["mean"] == pytest.approx(14.0) == out["domains"]["package-0"]
@@ -2279,17 +2317,18 @@ class TestValidity:
     def test_run_accepts_sensors(self, monkeypatch):
         from typer.testing import CliRunner
         import codegreen.cli.cli as cli
+        from codegreen.cli import backends, run_measure
         monkeypatch.setenv("CODEGREEN_PROVIDERS", "inherited")
         seen = []
 
-        class Fake(cli._EnergyBackend):
+        class Fake(backends._EnergyBackend):
             name = "fake"
             def is_available(self): return True
             def measure(self, command, timeout=None):
                 seen.append(os.environ.get("CODEGREEN_PROVIDERS"))
                 return 5.0, 1.0
 
-        monkeypatch.setattr(cli, "_get_energy_backend", lambda: Fake())
+        monkeypatch.setattr(run_measure, "_get_energy_backend", lambda: Fake())
         r = CliRunner().invoke(cli.app, ["run", "--json", "--no-validate", "-n", "1", "-w", "0", "--sensors", "rapl",
                                          "--", "true"])
         assert r.exit_code == 0 and seen == ["intel_rapl|amd_rapl"]
@@ -2299,7 +2338,7 @@ class TestValidityDefects:
     """Regressions found by real-run validation."""
 
     def test_replay_counts_every_exit_with_signed_energy(self):
-        from codegreen.cli.cli import _replay_checkpoint_events, measurement_validity, _measurement_cfg
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _replay_checkpoint_events, measurement_validity, _measurement_cfg
         func = {}
         _replay_checkpoint_events([("enter", "p", "a", 0, 0, "1"), ("enter", "f", "a", 0, 100, "1"),
                                    ("exit", "f", "b", 0, 100, "1"), ("enter", "f", "a", 5, 100, "1"),
@@ -2311,14 +2350,16 @@ class TestValidityDefects:
         assert "NEGATIVE_ENERGY" in measurement_validity(cps, _vsampler(), {}, _measurement_cfg())["reasons"]
 
     def test_coarse_keeps_c_main_return(self):
-        from codegreen.cli.cli import _filter_main_entry_points
+        from codegreen.cli.common import _filter_main_entry_points
         from codegreen.instrumentation.language_engine import LanguageEngine
         src = "int f(int x) { return x + 1; }\nint main(void) {\n  int s = 0;\n  for (int i = 0; i < 9; i++) s = f(s);\n  return s == 9 ? 0 : 1;\n}\n"
         pts = _filter_main_entry_points(LanguageEngine().analyze_code(src, "c").instrumentation_points, "c")
         assert sorted(p.type for p in pts) == ["function_enter", "function_return"] and {p.name for p in pts} == {"main"}
 
+    @pytest.mark.needs_energy
     def test_relative_c_binary_runs_and_binary_stdout_is_decoded(self, tmp_path, monkeypatch):
-        from codegreen.cli.cli import _run_energy_measurement, Language
+        from codegreen.cli.run_measure import _run_energy_measurement
+        from codegreen.cli.common import Language
         monkeypatch.chdir(tmp_path)
         Path("w.c").write_text('#include <stdio.h>\nint main(void) { fwrite("P4\\n\\xff\\xfe\\x80", 1, 6, stdout); return 0; }\n')
         r = _run_energy_measurement(Path("w.c"), Language.c, None, False, 30, None, True)
@@ -2326,7 +2367,8 @@ class TestValidityDefects:
         assert r["validity"]["reasons"] == ["INCOMPLETE_NO_CHECKPOINTS"]
 
     def test_launch_failure_is_incomplete_crash(self, tmp_path, monkeypatch):
-        from codegreen.cli.cli import _run_energy_measurement, Language
+        from codegreen.cli.run_measure import _run_energy_measurement
+        from codegreen.cli.common import Language
         (tmp_path / "w.py").write_text("pass\n")
         monkeypatch.setenv("PATH", str(tmp_path))
         r = _run_energy_measurement(tmp_path / "w.py", Language.python, None, False, 30, None, True)
@@ -2335,8 +2377,11 @@ class TestValidityDefects:
     def test_compile_failure_exits_3_with_compiler_output(self, tmp_path, monkeypatch):
         from typer.testing import CliRunner
         import codegreen.cli.cli as cli
-        monkeypatch.setattr(cli, "_should_run_actual_measurement", lambda: True)
-        (tmp_path / "w.c").write_text("int missing_symbol(void);\nint main(void) { return missing_symbol(); }\n")
+        from codegreen.cli import run_measure
+        monkeypatch.setattr(run_measure, "_should_run_actual_measurement", lambda: True)
+        # A compile-phase error: the old source (a declared, undefined function) only reached the compiler output through
+        # implicit-snprintf warnings, since without libcodegreen-nemb the real failure was the link of -lcodegreen-nemb.
+        (tmp_path / "w.c").write_text("int main(void) { return missing_symbol; }\n")
         r = CliRunner().invoke(cli.app, ["measure", "c", str(tmp_path / "w.c"), "--json"])
         out = json.loads(r.stdout[r.stdout.index("{"):])
         assert r.exit_code == 3 and out["error"] == "invalid_measurement: COMPILE_FAILED"
@@ -2344,10 +2389,10 @@ class TestValidityDefects:
 
     def test_overlapping_threads_are_flagged(self):
         import types
-        from codegreen.cli.cli import _build_comprehensive_json
+        from codegreen.cli.run_measure import _build_comprehensive_json
         cps = [_vcp("enter:main:E", 0, 0.0, 1, tid="1"), _vcp("enter:w:F", 10, 1.0, 5, tid="2"),
                _vcp("enter:w:F", 11, 1.1, 5, tid="3"), _vcp("exit:w:G", 30, 3.0, 20, tid="2"),
-               _vcp("exit:w:G", 31, 3.2, 21, tid="3"), _vcp("exit:main:X", 50, 4.0, 41, tid="1")]
+               _vcp("exit:w:G", 31, 3.2, 21, tid="3"), _vcp("exit:main:X", 1_000_000_000, 4.0, 41, tid="1")]
         v = TestValidity._check(cps=cps)
         assert v["status"] == "valid" and "3 threads" in v["warnings"]["OVERLAPPING_THREADS"]
         pts = [types.SimpleNamespace(id=i, type="function_enter", name=i, line=1, column=0, context="",
@@ -2362,49 +2407,56 @@ class TestValidityDefects:
         ([_vprov(), {**_vprov("nvidia_gpu", "gpu", "integrated_power", 100.0), "boundary_source": "counter"}], 1000)])
     def test_run_path_slows_the_sampler_unless_power_is_integrated(self, monkeypatch, providers, expected):
         import types
-        import codegreen.cli.cli as cli
+        from codegreen.cli import backends
         calls = []
         lib = types.SimpleNamespace(nemb_set_measurement_interval_ms=lambda ms: calls.append(ms) or 1)
-        b = cli._NEMBBackend()
+        b = backends._NEMBBackend()
         monkeypatch.setattr(b, "_init", lambda: lib)
         monkeypatch.setattr(b, "sampler", lambda: _vsampler(providers=providers))
         assert b.slow_sampler(1000) == expected and calls == ([1000] if expected else [])
 
     def test_coarse_filter_reads_entry_points_and_boundaries(self, monkeypatch):
         import types
-        import codegreen.cli.cli as cli
+        from codegreen.cli import common
         pts = [types.SimpleNamespace(name=n, type=t) for n, t in
                (("a", "function_enter"), ("a", "function_exit"), ("run", "function_enter"), ("run", "function_return"),
                 ("b", "loop_start"), ("b", "function_exit"))]
-        assert [(p.name, p.type) for p in cli._filter_main_entry_points(pts, "c")] == [("a", "function_enter"),
+        assert [(p.name, p.type) for p in common._filter_main_entry_points(pts, "c")] == [("a", "function_enter"),
                                                                                        ("b", "function_exit")]
-        real = cli._load_language_config
-        monkeypatch.setattr(cli, "_load_language_config", lambda lang: {
+        real = common._load_language_config
+        monkeypatch.setattr(common, "_load_language_config", lambda lang: {
             **real(lang), "instrumentation_config": {**real(lang)["instrumentation_config"], "entry_points": ["run"]}})
-        assert [p.type for p in cli._filter_main_entry_points(pts, "c")] == ["function_enter", "function_return"]
+        assert [p.type for p in common._filter_main_entry_points(pts, "c")] == ["function_enter", "function_return"]
 
-    def test_project_energy_pct_is_a_share_of_the_attributed_energy(self, tmp_path, monkeypatch):
+    def test_project_energy_pct_is_a_share_of_the_attributed_energy(self, tmp_path, monkeypatch, fake_sampled):
         """energy_pct divided inclusive energy by the sum of inclusive energies, which counts a nested call once per
         enclosing frame: a leaf holding 60 % of the energy read 37.5 % here (Heavy 29.96 % vs exclusive 59.88 %)."""
         from typer.testing import CliRunner
         import codegreen.cli.cli as cli
+        import types
+        from codegreen.cli import backends, project
         (tmp_path / "w.py").write_text("def heavy():\n    return 1\n\n\ndef main():\n    return heavy()\n\n\nmain()\n")
         cps = [_vcp("enter:main:a", 0, 0.0, 1), _vcp("enter:heavy:b", 10, 4.0, 11), _vcp("exit:heavy:c", 70, 10.0, 71),
-               _vcp("exit:main:d", 100, 10.0, 101)]
+               _vcp("exit:main:d", 1_000_000_000, 10.0, 101)]
 
-        class Fake(cli._EnergyBackend):
+        class Fake(backends._EnergyBackend):
             name = "fake"
             def is_available(self): return True
-            def run_project(self, cmd, cwd, checkpoint_file, env):
-                out = f"{cli._NEMB_RESULT_START}\n{json.dumps({'measurements': cps, 'sampler': _vsampler()})}\n{cli._NEMB_RESULT_END}\n"
-                return subprocess.CompletedProcess(cmd, 0, out.encode(), b""), 12.0, 1.0
+            def run_project(self, cmd, cwd, checkpoint_file, env, timeout=None):
+                out = f"{backends._NEMB_RESULT_START}\n{json.dumps({'measurements': cps, 'sampler': _vsampler()})}\n{backends._NEMB_RESULT_END}\n"
+                return types.SimpleNamespace(returncode=0, stdout=out.encode(), stderr=b"", cpu_ns=None, warnings={}), 12.0, 1.0
 
-        monkeypatch.setattr(cli._NEMBBackend, "is_available", lambda self: True)
-        monkeypatch.setattr(cli, "_get_energy_backend", lambda: Fake())
-        r = CliRunner().invoke(cli.app, ["project", "python", str(tmp_path), "--run-cmd", "true", "--json"])
-        f = json.loads(r.stdout[r.stdout.index("{"):])["runs"][0]["functions"]
+        fake_sampled([[("w.py", "main", 5), ("w.py", "heavy", 1)]] * 3 + [[("w.py", "main", 5)]] * 2)
+        monkeypatch.setattr(backends._NEMBBackend, "is_available", lambda self: True)
+        monkeypatch.setattr(project, "_get_energy_backend", lambda: Fake())
+        r = CliRunner().invoke(cli.app, ["project", "python", str(tmp_path), "--run-cmd", "true", "--json", "--basis", "probe"])
+        assert "{" in r.stdout, (r.output, r.exception)
+        run0 = json.loads(r.stdout[r.stdout.index("{"):])["runs"][0]
+        f = run0["functions"]
         assert r.exit_code == 0 and f["main"]["energy_pct"] == 100 and f["main"]["exclusive_pct"] == 40
-        assert f["heavy"]["energy_pct"] == f["heavy"]["exclusive_pct"] == 60
+        assert run0["attribution_pct"] == pytest.approx(100 * 10 / 12, abs=0.05), "the probe run's 10 J of 12 J, not over the sampled run's energy"
+        assert f["heavy"]["energy_pct"] == f["heavy"]["exclusive_pct"] == 60 and f["heavy"]["primary_basis"] == "probe"
+        assert f["heavy"]["sampled_self_share"] == pytest.approx(3.0 / 40.0)
 
     def test_benchmark_java_args_follow_the_class_name(self, tmp_path, monkeypatch):
         """`java -cp dir Class args`: the class name was passed as the first program argument (NumberFormatException)."""
@@ -2437,38 +2489,25 @@ class TestValidityDefects:
             suite.cleanup()
 
     def test_validity_expectations_come_from_the_run_gaps_and_window(self, monkeypatch):
-        """SAMPLER_STARVED was allowed only below two CPUs, and TOTAL_BELOW_RESOLUTION only below min_window_samples
-        intervals, though one late reading leaves a window of 2.2 intervals with one reading span."""
+        """SAMPLER_STARVED was allowed only below two CPUs, and TOTAL_BELOW_RESOLUTION only below min_window_updates
+        provider updates (config), though one late reading costs a window one update."""
         monkeypatch.syspath_prepend(str(_CG_REPO / "benchmark"))
         from validation.experiments import ValidityExperiment
         exp = ValidityExperiment()
         def rec(window_s, **kw):
             return {"mode": "fine", "window_s": window_s, "sampler": _vsampler(**kw)}
         assert exp.expectation(rec(1.0)) == (set(), set(), set())
-        assert exp.expectation(rec(0.022))[1] == {"TOTAL_BELOW_RESOLUTION", "ZERO_ENERGY"}
-        assert exp.expectation(rec(0.03))[1] == set()
+        assert exp.expectation(rec(0.042))[1] == {"TOTAL_BELOW_RESOLUTION", "ZERO_ENERGY"}  # 4.2 updates of 10 ms: within one of 5
+        assert exp.expectation(rec(0.03))[0] == {"TOTAL_BELOW_RESOLUTION"}
+        assert exp.expectation(rec(0.07))[1] == set()
+        gpu = [_vprov(), _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0)]
+        assert exp.expectation(rec(0.2, providers=gpu))[0] == set()  # judged on the headline CPU: 20 updates; NVML is not headline
         assert {"SAMPLER_STARVED", "TOTAL_BELOW_RESOLUTION"} <= exp.expectation(rec(1.0, max_gap_ns=400_000_000))[1]
         assert "SAMPLER_STARVED" in exp.expectation(rec(1.0, median_gap_ns=16_000_000))[1]
 
 
 class TestRound3:
     """Injected-runtime cleanup order, stdout-closing workloads, and toolchain selection."""
-
-    def test_interrupted_run_removes_injected_runtime_dirs(self, tmp_path):
-        src = tmp_path / "work.py"
-        original = "def spin(n):\n    return n\n\n\nif __name__ == '__main__':\n    spin(1)\n"
-        src.write_text("# instrumented\n" + original)
-        rt = tmp_path / "codegreen" / "runtime"
-        rt.mkdir(parents=True)
-        (rt / "CodeGreenStandaloneRuntime.java").write_text("// injected")
-        backup = tmp_path / ".codegreen_backup"
-        backup.mkdir()
-        (backup / "0.orig").write_text(original)
-        (backup / "manifest.json").write_text(json.dumps({str(src): "0.orig"}))
-        (backup / "runtime.json").write_text(json.dumps([str(rt / "CodeGreenStandaloneRuntime.java"), str(rt), str(rt.parent)]))
-        subprocess.run(["codegreen", "project", "python", str(tmp_path), "--source-glob", "work.py", "--run-cmd", "true"],
-                       cwd=tmp_path, capture_output=True, text=True, timeout=120)
-        assert src.read_text() == original and not (tmp_path / "codegreen").exists()
 
     def test_result_block_survives_a_closed_stdout(self, tmp_path):
         rt_dir = Path(codegreen.__file__).parent / "instrumentation" / "language_runtimes" / "python"
@@ -2480,26 +2519,49 @@ class TestRound3:
             "atexit.register(rt._report_at_exit)\nprint('payload')\nsys.stdout.close()\nos.close(1)\n")
         r = subprocess.run([sys.executable, "w.py"], cwd=tmp_path, capture_output=True, text=True, timeout=60,
                            env={**os.environ, "PYTHONPATH": str(rt_dir)})
-        from codegreen.cli.cli import _nemb_result_block
+        from codegreen.cli.backends import _nemb_result_block
         assert r.returncode == 0, r.stderr
         assert r.stdout.startswith("payload\n") and _nemb_result_block(r.stdout)["sampler"]["readings"] == 0
 
     def test_toolchain_prefers_configured_dirs_and_runs_with_its_own_binutils(self, tmp_path, monkeypatch):
-        import codegreen.cli.cli as cli
+        from codegreen.cli import common, run_measure
         bindir = tmp_path / "bin"
         bindir.mkdir()
         fake = bindir / "gcc"
         fake.write_text('#!/bin/sh\necho "PATH0=${PATH%%:*}" >&2\nexit 1\n')
         fake.chmod(0o755)
-        cfg = cli._measurement_cfg()
-        monkeypatch.setattr(cli, "_measurement_cfg", lambda: {**cfg, "toolchain": {**cfg["toolchain"], "prefer_dirs": [str(bindir)]}})
+        cfg = run_measure._measurement_cfg()
+        monkeypatch.setattr(run_measure, "_measurement_cfg", lambda: {**cfg, "toolchain": {**cfg["toolchain"], "prefer_dirs": [str(bindir)]}})
         monkeypatch.delenv("CC", raising=False)
-        assert cli._toolchain_compiler("c") == str(fake)
+        assert run_measure._toolchain_compiler("c") == str(fake)
         (tmp_path / "w.c").write_text("int main(void) { return 0; }\n")
-        binary, diag = cli._compile_instrumented(tmp_path / "w.c", cli.Language.c)
+        binary, diag, cmd = run_measure._compile_instrumented(tmp_path / "w.c", common.Language.c)
         assert binary is None and f"PATH0={bindir}" in diag
         monkeypatch.setenv("CC", "/usr/bin/true")
-        assert cli._toolchain_compiler("c") == "/usr/bin/true"
+        assert run_measure._toolchain_compiler("c") == "/usr/bin/true"
+
+
+def _session_lib(start, stop, abi: int = 5):
+    """A fake NEMB library for Session: `stop` is nemb_stop_session_v2; nemb_get_provider_energy_json answers for the last
+    stopped session, grouping its domains by provider as the real library does (gpu* domains belong to nvidia_gpu)."""
+    import types
+    last: Dict = {}
+
+    def wrapped_stop(sid, e, p, dur, buf, n):
+        ret = stop(sid, e, p, dur, buf, n)
+        last["domains"] = json.loads(buf.value.decode()) if ret > 0 else {}
+        return ret
+
+    def provider_json(buf, n):
+        groups: Dict = {}
+        for d, j in last["domains"].items():
+            g = groups.setdefault("nvidia_gpu" if d.startswith("gpu") else "intel_rapl", {"energy_j": 0.0, "domains": []})
+            g["domains"].append(d)
+            g["energy_j"] = None if j is None or g["energy_j"] is None else g["energy_j"] + j
+        buf.value = json.dumps(groups).encode()
+        return len(buf.value)
+    return types.SimpleNamespace(nemb_start_session=start, nemb_stop_session_v2=wrapped_stop,
+                                 nemb_get_provider_energy_json=provider_json, nemb_abi_version=lambda: abi)
 
 
 class TestInvalidReads:
@@ -2536,11 +2598,10 @@ class TestInvalidReads:
                 return 0
             e._obj.value, dur._obj.value, buf.value = 5.0, 1.0, b'{"package-0": 5.0}'
             return len(buf.value)
-        lib = types.SimpleNamespace(nemb_start_session=lambda n: next(ids), nemb_stop_session_v2=stop,
-                                    nemb_abi_version=lambda: 4)
+        lib = _session_lib(lambda n: next(ids), stop, 4)
         client = types.SimpleNamespace(lib=lib, abi=4, get_final_measurements=lambda: {"sampler": _vsampler()})
         monkeypatch.setattr(rt, "_get_nemb_client", lambda: client)
-        s = rt.Session("inv", save_to_file=False, warn_on_concurrent=False).start()
+        s = rt.Session("inv", save_to_file=False).start()
         for name in ("ok", "bad"):
             with s.task(name):
                 pass
@@ -2551,24 +2612,73 @@ class TestInvalidReads:
         assert rep["meta"]["measurement_quality"] == "provider_read_failed"
         assert rep["validity"]["reasons"] == ["PROVIDER_READ_FAILED"]
 
-    def test_session_warns_gpu_in_total(self, monkeypatch):
-        """A Session total that sums a GPU with the CPU carries GPU_IN_TOTAL and warns it, like measure and run."""
+    def test_session_survives_a_provider_lost_at_a_boundary(self, monkeypatch):
+        import types
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        ids = iter(range(1, 10))
+
+        def stop(sid, e, p, dur, buf, n):
+            e._obj.value, dur._obj.value = 5.0, 1.0
+            e._obj.value = 6.0 if sid.value == 1 else 5.0  # the first task read the GPU too
+            buf.value = b'{"package-0": 5.0, "gpu0": null, "gpu1": null}' if sid.value == 2 else b'{"package-0": 5.0, "gpu0": 1.0}'
+            return len(buf.value)
+        lib = _session_lib(lambda n: next(ids), stop, 5)
+        client = types.SimpleNamespace(lib=lib, abi=5, get_final_measurements=lambda: {"sampler": _vsampler()})
+        monkeypatch.setattr(rt, "_get_nemb_client", lambda: client)
+        s = rt.Session("lost", save_to_file=False).start()
+        for name in ("ok", "lost"):
+            with s.task(name):
+                pass
+        rep = s.stop()  # a null domain used to raise TypeError in the negative-energy check and the power division
+        ok, lost = rep["tasks"]
+        assert ok["lost_domains"] == [] and lost["lost_domains"] == ["gpu0", "gpu1"]
+        assert lost["valid"] and lost["domains"] == {"package-0": 5.0} and set(lost["domains_power_w"]) == {"package-0"}
+        assert rep["totals"]["lost_domains"] == ["gpu0", "gpu1"]
+        assert rep["totals"]["energy_j"] == 10.0 and rep["totals"]["domains"] == {"package-0": 10.0}  # one provider set: the GPU's 1 J of the first task is out too
+        assert ok["providers"]["nvidia_gpu"]["energy_j"] == 1.0 and lost["providers"]["nvidia_gpu"]["energy_j"] is None
+        assert "PROVIDER_LOST" in rep["validity"]["warnings"] and "lost" in rep["validity"]["warnings"]["PROVIDER_LOST"]
+
+    def test_session_surfaces_concurrent_measurement_from_the_sampler_block(self, monkeypatch):
         import types
         from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
 
         def stop(sid, e, p, dur, buf, n):
-            e._obj.value, dur._obj.value, buf.value = 5.0, 2.0, b'{"package-0": 4.0, "gpu0": 1.0}'
+            e._obj.value, dur._obj.value, buf.value = 5.0, 1.0, b'{"package-0": 5.0}'
             return len(buf.value)
-        lib = types.SimpleNamespace(nemb_start_session=lambda n: 1, nemb_stop_session_v2=stop, nemb_abi_version=lambda: 4)
+        lib = _session_lib(lambda n: 1, stop, 5)
+        sampler = _vsampler(concurrent_sessions=[{"pid": 4242, "name": "other"}])
+        client = types.SimpleNamespace(lib=lib, abi=5, get_final_measurements=lambda: {"sampler": sampler})
+        monkeypatch.setattr(rt, "_get_nemb_client", lambda: client)
+        s = rt.Session("conc", save_to_file=False).start()
+        with s.task("t"):
+            pass
+        rep = s.stop()
+        assert rep["validity"]["status"] == "valid" and "4242" in rep["validity"]["warnings"]["CONCURRENT_MEASUREMENT"]
+        assert not hasattr(rt.Session, "warn_on_concurrent") and "warn_on_concurrent" not in rt.Session.__init__.__code__.co_varnames
+
+    def test_session_total_sums_the_headline_domains_only_and_keeps_every_domain(self, monkeypatch):
+        """A 0.5 s task on a host with a GPU: the total is the CPU package's (the default headline), as `run` counts it, not the
+        scalar of every provider; the GPU's energy stays under domains and there is no GPU_IN_TOTAL to warn about."""
+        import types
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+
+        def stop(sid, e, p, dur, buf, n):
+            e._obj.value, dur._obj.value, buf.value = 5.0, 0.5, b'{"package-0": 4.0, "gpu0": 1.0}'
+            return len(buf.value)
+        lib = _session_lib(lambda n: 1, stop, 4)
         provs = [_vprov(), _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, boundary_source="counter")]
         client = types.SimpleNamespace(lib=lib, abi=4, get_final_measurements=lambda: {"sampler": _vsampler(providers=provs)})
         monkeypatch.setattr(rt, "_get_nemb_client", lambda: client)
-        s = rt.Session("mixed", save_to_file=False, warn_on_concurrent=False).start()
+        s = rt.Session("mixed", save_to_file=False).start()
         with s.task("t"):
             pass
-        with pytest.warns(RuntimeWarning, match="GPU_IN_TOTAL: total sums GPU provider"):
-            rep = s.stop()
-        assert rep["validity"]["status"] == "valid" and list(rep["validity"]["warnings"]) == ["GPU_IN_TOTAL"]
+        rep = s.stop()
+        assert rep["totals"]["energy_j"] == 4.0 and rep["totals"]["domains"] == {"package-0": 4.0, "gpu0": 1.0}
+        assert rep["tasks"][0]["energy_j"] == 4.0 and rep["tasks"][0]["domains"] == {"package-0": 4.0, "gpu0": 1.0}
+        assert rep["validity"]["status"] == "valid" and "GPU_IN_TOTAL" not in rep["validity"]["warnings"]
+        w: Dict[str, str] = {}
+        rt._provider_warnings(_vsampler(providers=provs), w)  # a total that does sum the GPU (run, measure) still warns
+        assert "GPU_IN_TOTAL" in w
 
     def test_session_flags_shared_and_short_tasks(self, monkeypatch):
         """A boundary read while another task is open is shared (the backend adds the power integral to the last
@@ -2590,11 +2700,11 @@ class TestInvalidReads:
             seen.append(("stop", bool(open_sids)))
             e._obj.value, dur._obj.value, buf.value = 5.0, {1: 2.0, 2: 0.5, 3: 2.0}[sid.value], b'{"gpu0": 5.0}'
             return len(buf.value)
-        lib = types.SimpleNamespace(nemb_start_session=start, nemb_stop_session_v2=stop, nemb_abi_version=lambda: 4)
+        lib = _session_lib(start, stop, 4)
         gpu = _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, boundary_source="counter")
         client = types.SimpleNamespace(lib=lib, abi=4, get_final_measurements=lambda: {"sampler": _vsampler(providers=[gpu])})
         monkeypatch.setattr(rt, "_get_nemb_client", lambda: client)
-        s = rt.Session("shared", save_to_file=False, warn_on_concurrent=False).start()
+        s = rt.Session("shared", save_to_file=False).start()
         with s.task("outer"):
             with s.task("inner"):
                 pass
@@ -2632,8 +2742,8 @@ class TestValidityReplication:
     @staticmethod
     def _measure(tmp_path, *args, pin: str = "", lang: str = "java", src: Optional[Path] = None):
         src = src or _java_workload(tmp_path)
-        cmd = (["taskset", "-c", pin] if pin else []) + ["codegreen", "measure", lang, src.name, "--json", *args]
-        p = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300)
+        cmd = (["taskset", "-c", pin] if pin else []) + [*_CG, "measure", lang, src.name, "--json", *args]
+        p = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300, env=_cg_env())
         return p.returncode, json.loads(p.stdout)
 
     def test_single_cpu_affinity_is_flagged(self, tmp_path):
@@ -2648,7 +2758,7 @@ class TestValidityReplication:
         assert rc == 3 and "TOTAL_BELOW_RESOLUTION" in out["validity"]["reasons"]
 
     def test_sensors_select_providers(self, tmp_path):
-        rc, out = self._measure(tmp_path, "--sensors", "rapl", "1000000")
+        rc, out = self._measure(tmp_path, "--sensors", "rapl", "5000000")
         providers = out["summary"]["providers"]
         assert rc == 0 and providers in (["intel_rapl"], ["amd_rapl"])
         assert out["summary"]["energy_by_provider"][providers[0]] == pytest.approx(out["summary"]["total_energy_j"])
@@ -2669,9 +2779,1396 @@ class TestValidityReplication:
             "c.mark_checkpoint('enter:w:a#inv_1_t1')\nt = time.perf_counter()\n"
             "while time.perf_counter() - t < 0.2:\n    pass\n"
             "c.mark_checkpoint('exit:w:b#inv_1_t1')\nr = c.get_final_measurements()\n"
-            "print(json.dumps([r['sampler'], rt.measurement_validity(r['measurements'], r['sampler'], {}, rt._measurement_cfg())]))\n")
+            "print(json.dumps([r['sampler'], rt.measurement_validity((r['probe'] or {}).get('window') or r['measurements'], r['sampler'], {}, rt._measurement_cfg())]))\n")
         p = subprocess.run([sys.executable, "w.py"], cwd=tmp_path, capture_output=True, text=True, timeout=60,
                            env={**os.environ, "PYTHONPATH": str(_CG_REPO), "CODEGREEN_PROVIDERS": "intel_rapl|amd_rapl"})
         sampler, v = json.loads(p.stdout.splitlines()[-1])
         assert sampler["last_ns"] - sampler["first_ns"] > 4e8 and sampler["max_gap_ns"] < 1e8
         assert v["reasons"] == [], v["detail"]
+
+
+# ---------------------------------------------------------------------------
+# W1-cli: launcher, --cores, calibration, sensors policy, schema versions, doctor
+# ---------------------------------------------------------------------------
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+
+
+class TestLauncher:
+    def test_timeout_kills_the_whole_process_tree(self, tmp_path):
+        from codegreen.cli.launcher import launch
+        pidfile = tmp_path / "grandchild.pid"
+        script = f"import subprocess,sys,time; g=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); open({str(pidfile)!r},'w').write(str(g.pid)); time.sleep(60)"
+        res = launch([sys.executable, "-c", script], timeout=2.0)
+        gpid = int(pidfile.read_text())
+        deadline = time.time() + 10
+        while _alive(gpid) and time.time() < deadline:
+            time.sleep(0.1)
+        assert res.timed_out and res.wall_s < 15 and not _alive(gpid)
+
+    def test_grandchild_holding_output_does_not_hang_the_wait(self):
+        from codegreen.cli.launcher import launch
+        res = launch(["sh", "-c", "(sleep 30 &) ; echo done"], timeout=20.0)
+        assert res.stdout.strip() == b"done" and res.wall_s < 10 and not res.timed_out
+
+    def test_no_timeout_when_none_and_logs_saved(self, tmp_path):
+        from codegreen.cli.launcher import launch
+        res = launch([sys.executable, "-c", "import sys;print('o'*3000);print('e',file=sys.stderr)"], timeout=None, log_dir=tmp_path, tag="t")
+        assert res.returncode == 0 and len(res.stdout) > 3000 and (tmp_path / "t.stdout").read_bytes() == res.stdout
+        assert (tmp_path / "t.stderr").read_bytes().strip() == b"e" and res.stdout_path == tmp_path / "t.stdout"
+        assert len(res.tail(2).splitlines()) <= 2
+
+    def test_timeouts_come_from_config_not_code(self):
+        from codegreen.cli.launcher import timeout_s
+        assert timeout_s("project", "run_timeout_s") is None and timeout_s("project", "build_timeout_s") == 600
+        assert timeout_s("measure", "timeout_s", 7) == 7
+        for mod in ("run_measure", "project", "validate", "backends"):
+            src = (_CG_REPO / "codegreen" / "cli" / f"{mod}.py").read_text()
+            assert not re.search(r"timeout\s*=\s*(300|600|\w+\s*\+\s*(30|60))\b", src), mod
+
+    @pytest.mark.skipif(sys.platform != "linux" or not __import__("shutil").which("taskset"), reason="needs taskset")
+    def test_cores_pin_the_workload_and_tell_a_library_in_it_not_to_pin_a_sampler(self):
+        from codegreen.cli.launcher import launch
+        cpu = sorted(os.sched_getaffinity(0))[0]
+        res = launch([sys.executable, "-c", "import os;print(sorted(os.sched_getaffinity(0)), os.environ.get('CODEGREEN_WORKLOAD_CPUS'), os.environ['CODEGREEN_SAMPLER_CPU'])"], cores=str(cpu))
+        assert res.stdout.decode().strip() == f"[{cpu}] None off"
+
+    def test_cores_refuses_a_self_pinning_command_and_bad_specs(self, monkeypatch):
+        import typer
+        from codegreen.cli.launcher import export_cores
+        monkeypatch.delenv("CODEGREEN_WORKLOAD_CPUS", raising=False)
+        for cores, cmd in (("0", "taskset -c 1 ./a"), ("x", "./a"), ("9999999", "./a")):
+            with pytest.raises(typer.BadParameter):
+                export_cores(cores, cmd)
+        assert "CODEGREEN_WORKLOAD_CPUS" not in os.environ
+
+    def test_run_cores_conflict_is_a_cli_error(self):
+        parsed, out, err, rc = _cli_run("run", "--cores", "0", "--json", "--", "taskset", "-c", "1", "true")
+        assert rc != 0 and "already pins CPUs" in _plain(out + err)
+
+
+def _cal_domain(blocks, block_s=5.0, mean=None, half=0.0, edge=0.0):
+    import statistics
+    mean = statistics.mean(blocks) if mean is None else mean
+    v = statistics.variance(blocks)
+    return {"mean_w": mean, "boundary_mean_w": mean + edge, "std_w": 1.0, "duration_s": len(blocks) * block_s, "samples": 58,
+            "span_s": len(blocks) * block_s, "var_rate_w2s": v * block_s, "block_s": block_s, "n_blocks": len(blocks), "block_means_w": blocks,
+            "half_diff_w": half, "half_bound_w": 3 * (v * 2 / (len(blocks) // 2)) ** 0.5, "boundary_diff_w": edge, "boundary_bound_w": 3 * (v / len(blocks)) ** 0.5}
+
+
+class TestCalibration:
+    BLOCKS = [40.0, 41.0] * 6
+    SAMPLER = {"interval_ms": 1000, "providers": [{"name": "intel_rapl", "domains": ["package-0"]}]}
+
+    def _write(self, tmp_path, monkeypatch, domains=None, key="1000ms/parent", entry=None, **over):
+        from datetime import timezone
+        from codegreen.cli.calibrate import host_state
+        path = tmp_path / "calibration.json"
+        e = {"sampler_interval_ms": 1000, "samplers": "parent", "providers": ["intel_rapl"], "domains": domains or {"package-0": _cal_domain(self.BLOCKS)},
+             "quiet_check": {"max_busy_cpus": 0.5, "observed": 0.1, "quiet": True}, **(entry or {})}
+        doc = {"schema_version": "2", "configurations": {key: e}, "host": socket.gethostname(), **host_state(),
+               "quiet_check": {"max_busy_cpus": 0.5, "observed": 0.1, "quiet": True},
+               "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), **over}
+        path.write_text(json.dumps(doc))
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        cfg["calibration"]["path"] = str(path)
+        monkeypatch.setattr("codegreen.cli.calibrate.load_config", lambda *a, **k: cfg)
+        return cfg
+
+    def test_load_idle_reasons(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import load_idle
+        cfg = self._write(tmp_path, monkeypatch)
+        assert load_idle(sampler=self.SAMPLER)[1] is None
+        assert "stale" in load_idle(max_age_h=0, sampler=self.SAMPLER)[1]
+        self._write(tmp_path, monkeypatch, host="elsewhere")
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("host_mismatch")
+        self._write(tmp_path, monkeypatch, entry={"quiet_check": {"max_busy_cpus": 0.5, "observed": 3.0, "quiet": False}})
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("unquiet")
+        self._write(tmp_path, monkeypatch, domains={"package-0": _cal_domain([40.0, 41.0] * 2)})
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("insufficient")
+        self._write(tmp_path, monkeypatch, governor="powersave-other")
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("policy_mismatch")
+        Path(cfg["calibration"]["path"]).unlink()
+        idle, reason = load_idle(sampler=self.SAMPLER)
+        assert idle is None and reason.startswith("missing")
+
+    def test_the_entry_of_the_reports_own_configuration_is_selected(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import idle_fields, load_idle
+        self._write(tmp_path, monkeypatch)
+        assert load_idle(sampler=self.SAMPLER)[1] is None
+        assert load_idle(sampler={**self.SAMPLER, "interval_ms": 10})[1].startswith("configuration_missing")
+        assert load_idle(sampler=self.SAMPLER, samplers="parent+child")[1].startswith("configuration_missing")
+        assert load_idle(sampler={**self.SAMPLER, "providers": [{"name": "intel_rapl"}, {"name": "nvidia_gpu"}]})[1].startswith("provider_mismatch")
+        v = {"warnings": {}}
+        f = idle_fields({"package-0": 1000.0}, 10.0, v, sampler={**self.SAMPLER, "interval_ms": 10})
+        assert f["domains_split"] is None and f["idle"]["status"] == "configuration_missing" and "IDLE_UNCALIBRATED" in v["warnings"]
+
+    def test_a_domain_outside_the_headline_cannot_refuse_the_idle_calibration(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import load_idle
+        bad = {**_cal_domain(self.BLOCKS), "boundary_diff_w": 9.0, "boundary_bound_w": 0.1}
+        self._write(tmp_path, monkeypatch, domains={"package-0": _cal_domain(self.BLOCKS), "gpu0": bad})
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("inconsistent") and "gpu0" in load_idle(sampler=self.SAMPLER)[1]
+        idle, reason = load_idle(sampler=self.SAMPLER, headline=["package-0"])
+        assert reason is None and set(idle) == {"package-0"}
+        assert load_idle(sampler=self.SAMPLER, headline=["gpu0"])[1].startswith("inconsistent")
+
+    def test_nonstationary_and_inconsistent_probes_are_refused(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import idle_fields, load_idle
+        drift = {"package-0": _cal_domain(self.BLOCKS, half=5.0)}
+        self._write(tmp_path, monkeypatch, domains=drift)
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("nonstationary")
+        v = {"warnings": {}}
+        idle_fields({"package-0": 1000.0}, 10.0, v, sampler=self.SAMPLER)
+        assert "IDLE_NONSTATIONARY" in v["warnings"] and "IDLE_UNCALIBRATED" not in v["warnings"]
+        self._write(tmp_path, monkeypatch, domains={"package-0": _cal_domain(self.BLOCKS, edge=5.0)})
+        assert load_idle(sampler=self.SAMPLER)[1].startswith("inconsistent")
+
+    def test_idle_split_math(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import idle_split, load_idle
+        self._write(tmp_path, monkeypatch, domains={"package-0": _cal_domain(self.BLOCKS, mean=40.0)})
+        idle, _ = load_idle(sampler=self.SAMPLER)
+        split, warns = idle_split(idle, None, {"package-0": 1000.0, "core": 400.0}, 10.0)
+        assert split == {"package-0": {"dynamic_j": 600.0, "static_j": 400.0}} and warns == {}
+        split, warns = idle_split(None, "missing: x", {"package-0": 1.0}, 1.0)
+        assert split is None and warns == {"IDLE_UNCALIBRATED": "missing: x"}
+
+    def test_dynamic_below_noise_uses_the_batch_means_variance_rate(self, tmp_path, monkeypatch):
+        """k * sqrt(s2 * (T + T^2/T_cal)), s2 = Var(block mean power) * block_s: the interval-std bound overstated it ~6.5x at T=60 s."""
+        import math, statistics
+        from codegreen.cli.calibrate import idle_split, load_idle
+        cfg = self._write(tmp_path, monkeypatch)
+        idle, _ = load_idle(sampler=self.SAMPLER)
+        mean = idle["package-0"]["mean_w"]
+        s2 = statistics.variance(self.BLOCKS) * 5.0
+        T = 60.0
+        noise = cfg["calibration"]["noise_k"] * math.sqrt(s2 * (T + T * T / 60.0))
+        for dyn, expect in ((noise * 0.9, True), (noise * 1.1, False), (-noise * 0.9, True)):
+            _, warns = idle_split(idle, None, {"package-0": mean * T + dyn}, T)
+            assert ("DYNAMIC_BELOW_NOISE" in warns) is expect
+        assert cfg["calibration"]["noise_k"] * idle["package-0"]["std_w"] * T > 2 * noise
+
+    def test_noise_test_sums_only_the_headline_domains(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import idle_split, load_idle
+        noisy = [10.0, 30.0] * 6
+        self._write(tmp_path, monkeypatch, domains={"package-0": _cal_domain(self.BLOCKS, mean=40.0), "gpu0": _cal_domain(noisy, mean=20.0)})
+        idle, _ = load_idle(sampler=self.SAMPLER)
+        e = {"package-0": 40.0 * 60 + 400.0, "gpu0": 20.0 * 60}
+        assert "DYNAMIC_BELOW_NOISE" in idle_split(idle, None, e, 60.0)[1]
+        assert "DYNAMIC_BELOW_NOISE" not in idle_split(idle, None, e, 60.0, headline=["package-0"])[1]
+
+    def _fake_session(self, ts_of):
+        class FakeSession:
+            def __init__(self, *a, **k): self.interval = k.get("sample_interval_ms")
+            def start(self): return self
+            def task(self, n):
+                return contextlib.nullcontext()
+            def stop(self):
+                ts = ts_of()
+                return {"sampler": {"interval_ms": self.interval, "providers": [{"name": "intel_rapl"}]},
+                        "tasks": [{"domains": {"package-0": ts[-1]["domain_j"]["package-0"] if ts else 1.0, "core": 1.0}, "duration_s": 60.0, "timeseries": ts}]}
+        return FakeSession
+
+    @staticmethod
+    def _series(n):
+        ts, j = [], 0.0
+        for i in range(n + 1):
+            ts.append({"t_ns": i * 1_000_000_000, "domain_j": {"package-0": j, "core": 0.1 * i}})
+            j += 40.0 + (1.0 if (i // 5) % 2 else 0.0)
+        return ts
+
+    def test_measure_idle_with_a_fake_session(self, monkeypatch):
+        import statistics
+        import codegreen.cli.calibrate as cal
+        monkeypatch.setattr(cal, "Session", self._fake_session(lambda: self._series(60)))
+        monkeypatch.setattr(cal, "busy_cpu_seconds", lambda: 0.0)
+        e = cal.measure_idle(0.01, 250)
+        d = e["domains"]["package-0"]
+        assert list(e["domains"]) == ["package-0"] and e["sampler_interval_ms"] == 250 and e["samplers"] == "parent" and e["providers"] == ["intel_rapl"]
+        assert d["n_blocks"] == 12 and d["block_s"] == 5 and len(d["block_means_w"]) == 12 and d["span_s"] == 60
+        assert d["mean_w"] == pytest.approx(statistics.mean(d["block_means_w"])) and d["boundary_mean_w"] == pytest.approx(d["mean_w"], rel=0.05)
+        assert d["var_rate_w2s"] == pytest.approx(statistics.variance(d["block_means_w"]) * 5.0) and d["std_w"] > 0
+        assert abs(d["half_diff_w"]) <= d["half_bound_w"] and abs(d["boundary_diff_w"]) <= d["boundary_bound_w"]
+        assert e["summed"]["domains"] == ["package-0"] and e["summed"]["var_rate_w2s"] == pytest.approx(d["var_rate_w2s"]) and e["quiet_check"]["quiet"] is True
+
+    def test_calibrate_holds_an_entry_per_configuration(self, tmp_path, monkeypatch):
+        import codegreen.cli.calibrate as cal
+        cfg = self._write(tmp_path, monkeypatch)
+        calls = []
+        monkeypatch.setattr(cal, "configuration_interval_ms", lambda src: {"run_path": 1000, "coordinator": 10}[src])
+        monkeypatch.setattr(cal, "poller_interval_ms", lambda: 1.0)
+        monkeypatch.setattr(cal.shutil, "which", lambda tool: "/usr/bin/" + tool)
+        monkeypatch.setattr(cal, "measure_idle", lambda d, interval, child=False: calls.append((interval, child)) or {
+            "sampler_interval_ms": cal.poller_interval_ms() if child == "java_poller" else interval,
+            "samplers": f"parent+{child}" if child == "java_poller" else "parent+child" if child else "parent",
+            "providers": ["intel_rapl"], "domains": {}, "quiet_check": {"max_busy_cpus": 0.5, "observed": 0.1, "quiet": True}})
+        doc = cal.calibrate(1)
+        assert calls == [(1000, False), (10, True), (10, "java_poller"), (10, False)]
+        assert sorted(doc["configurations"]) == ["1000ms/parent", "10ms/parent", "10ms/parent+child", "1ms/parent+java_poller"]
+        assert json.loads(Path(cfg["calibration"]["path"]).read_text())["configurations"].keys() == doc["configurations"].keys()
+        monkeypatch.setattr(cal, "poller_interval_ms", lambda: 10.0)
+        assert "10ms/parent+java_poller" in cal.calibrate(1)["configurations"]
+        monkeypatch.setattr(cal, "poller_interval_ms", lambda: 1.0)
+        monkeypatch.setattr(cal.shutil, "which", lambda tool: None)
+        calls.clear()
+        assert sorted(cal.calibrate(1)["configurations"]) == ["1000ms/parent", "10ms/parent", "10ms/parent+child"] and (10, "java_poller") not in calls
+        assert {"governor", "turbo", "cstate_policy", "host", "timestamp"} <= set(doc) and doc["quiet_check"]["quiet"]
+
+    def test_too_few_blocks_refuses_instead_of_fabricating(self, monkeypatch):
+        import codegreen.cli.calibrate as cal
+        monkeypatch.setattr(cal, "Session", self._fake_session(lambda: self._series(30)))
+        with pytest.raises(RuntimeError, match="min_blocks"):
+            cal.measure_idle(0.01, 1000)
+        monkeypatch.setattr(cal, "Session", self._fake_session(lambda: []))
+        with pytest.raises(RuntimeError, match="time series"):
+            cal.measure_idle(0.01, 1000)
+
+    def test_calibrate_json_stdout_is_only_the_document(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        import codegreen.cli.calibrate as cal
+        import codegreen.cli.cli as cli
+        doc = {"schema_version": "2", "configurations": {}, "quiet_check": {"max_busy_cpus": 0.5, "observed": 3.0, "quiet": False}}
+        monkeypatch.setattr(cal, "calibrate", lambda *a, **k: doc)
+        r = CliRunner().invoke(cli.app, ["calibrate", "idle", "--json"])
+        assert r.exit_code == 3 and json.loads(r.stdout)["quiet_check"]["quiet"] is False and "UNQUIET" in r.stderr and "UNQUIET" not in r.stdout
+
+    @pytest.mark.needs_energy
+    def test_child_sampler_hosts_a_second_sampler_thread(self):
+        import psutil
+        from codegreen.cli.calibrate import child_sampler
+        with child_sampler():
+            kids = [p for p in psutil.Process().children(recursive=True) if "mark_checkpoint" in " ".join(p.cmdline())]
+            assert kids and kids[0].num_threads() >= 2
+        assert not [p for p in psutil.Process().children(recursive=True) if "mark_checkpoint" in " ".join(p.cmdline())]
+
+
+class TestSensorsPolicy:
+    @staticmethod
+    def _lib(doc):
+        def fn(buf, size):
+            raw = json.dumps(doc).encode()
+            buf.value = raw
+            return len(raw)
+        return type("Lib", (), {"nemb_gpu_processes_json": staticmethod(fn)})()
+
+    def test_auto_excludes_only_domains_the_evidence_covers_and_no_process_used(self):
+        from codegreen.cli.backends import GpuWatch, sensors_policy
+        w = GpuWatch(self._lib({"devices": {"gpu0": [os.getpid()], "gpu1": [1]}, "errors": {}}))
+        w(os.getpid())
+        p = sensors_policy(None, w, ["gpu0", "gpu1", "amd_gpu0"])
+        assert p["gpu_excluded"] == ["gpu1"] and p["gpu_unverified"] == ["amd_gpu0"] and p["gpu_evidence"]["domains_used"] == {"gpu0": [os.getpid()]}
+        explicit = sensors_policy(["rapl"], w, ["gpu1"])
+        assert explicit["mode"] == "explicit" and explicit["gpu_excluded"] == [] and explicit["gpu_unverified"] == []
+
+    def test_no_evidence_keeps_every_gpu_domain(self):
+        from codegreen.cli.backends import GpuWatch, sensors_policy
+        for watch in (None, GpuWatch(None), GpuWatch(self._lib({"devices": {}, "errors": {"nvml": "no driver"}})), GpuWatch(self._lib({"devices": {"gpu0": []}, "errors": {}}))):
+            p = sensors_policy(None, watch, ["gpu0"])
+            assert p["gpu_excluded"] == [] and p["gpu_unverified"] == ["gpu0"]
+        w = GpuWatch(self._lib({"devices": {}, "errors": {"nvml": "no driver"}}))
+        w(os.getpid())
+        p = sensors_policy(None, w, ["gpu0"])
+        assert p["gpu_excluded"] == [] and p["gpu_unverified"] == ["gpu0"] and "nvml: no driver" in p["gpu_evidence"]["error"]
+
+    def test_errors_are_copied_into_the_evidence(self):
+        from codegreen.cli.backends import GpuWatch
+        w = GpuWatch(self._lib({"devices": {"gpu0": []}, "errors": {"amd_smi": "not installed"}}))
+        w(os.getpid())
+        assert "amd_smi: not installed" in w.evidence()["error"] and w.usable and w.evidence()["devices_seen"] == ["gpu0"]
+
+    def test_process_tree_is_walked_only_when_nvml_lists_pids(self, monkeypatch):
+        import psutil
+        from codegreen.cli.backends import GpuWatch
+        monkeypatch.setattr(psutil, "Process", lambda *a: (_ for _ in ()).throw(AssertionError("tree walked")))
+        w = GpuWatch(self._lib({"devices": {"gpu0": []}, "errors": {}}))
+        w(os.getpid())
+        assert w.polls == 1
+
+    def test_warnings_name_the_domains(self):
+        from codegreen.cli.backends import sensor_warnings
+        ev = {"source": "x", "polls": 3, "usable": True, "error": None, "devices_seen": ["gpu1"], "domains_used": {}}
+        v = {"warnings": {"GPU_IN_TOTAL": "t"}}
+        sensor_warnings(v, {"gpu_excluded": ["gpu1"], "gpu_unverified": [], "gpu_evidence": ev}, {})
+        assert "GPU_IN_TOTAL" not in v["warnings"] and "gpu1" in v["warnings"]["GPU_EXCLUDED"] and "GPU_EVIDENCE_UNAVAILABLE" not in v["warnings"]
+        v = {"warnings": {"GPU_IN_TOTAL": "t"}}
+        sensor_warnings(v, {"gpu_excluded": ["gpu1"], "gpu_unverified": ["amd_gpu0"], "gpu_evidence": ev}, {"AFFINITY_ESCAPED": "a"})
+        assert {"GPU_IN_TOTAL", "GPU_EXCLUDED", "GPU_EVIDENCE_UNAVAILABLE", "AFFINITY_ESCAPED"} <= set(v["warnings"]) and "amd_gpu0" in v["warnings"]["GPU_EVIDENCE_UNAVAILABLE"]
+
+    def test_run_window_is_judged_per_provider_against_the_headline(self):
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import run_validity, _measurement_cfg
+        cfg = _measurement_cfg()
+        sampler = _vsampler(providers=[_vprov(ms=1.0), {**_vprov("nvidia_gpu", "gpu", "counter", 100.0), "counter_check": {}}])
+        v = run_validity([5.0], 0.5, sampler, cfg, headline={"package-0"})  # 0.5 s: 500 CPU updates, 5 GPU updates (< 10)
+        assert v["status"] == "valid" and "nvidia_gpu" in v["warnings"]["COARSE_PROVIDER_RESOLUTION"]
+        v = run_validity([5.0], 0.5, sampler, cfg, headline={"package-0", "gpu0"})
+        assert v["reasons"] == ["RUN_BELOW_RESOLUTION"] and "nvidia_gpu" in v["detail"]["RUN_BELOW_RESOLUTION"]
+        assert run_validity([5.0], 0.5, sampler, cfg)["status"] == "valid"  # default headline: CPU
+        assert run_validity([5.0], 0.005, sampler, cfg)["reasons"] == ["RUN_BELOW_RESOLUTION"]
+
+    def test_session_task_below_a_headline_or_other_provider_resolution(self):
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import task_checks, _measurement_cfg
+        sampler = _vsampler(providers=[_vprov(ms=1.0), {**_vprov("nvidia_gpu", "gpu", "counter", 100.0), "counter_check": {}}])
+        task = lambda d: {"name": f"t{d}", "duration_s": d, "shared_boundary": False}
+        r, w = {}, {}
+        task_checks([task(0.5)], sampler, _measurement_cfg(), r, w)
+        assert "TASK_BELOW_RESOLUTION" not in w and "nvidia_gpu" in w["WINDOW_BELOW_PROVIDER_RESOLUTION"]
+        w = {}
+        task_checks([task(0.005)], sampler, _measurement_cfg(), r, w)
+        assert "TASK_BELOW_RESOLUTION" in w and not r
+
+    def test_checkpoint_energy_drops_only_providers_whose_devices_are_all_excluded(self):
+        from codegreen.cli.backends import policy_gone
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import exclude_providers
+        sampler = {"providers": [{"name": "intel_rapl", "hardware_type": "cpu", "counter_check": {}},
+                                 {"name": "nvidia_gpu", "hardware_type": "gpu", "counter_check": {"gpu0": {}, "gpu1": {}}}]}
+        m = [{"joules": 10.0, "provider_j": {"intel_rapl": 6.0, "nvidia_gpu": 4.0}}]
+        gone = lambda excluded: exclude_providers(m, policy_gone(sampler, {"gpu_excluded": excluded}))[0]["joules"]
+        assert gone(["gpu0", "gpu1"]) == 6.0 and gone(["gpu1"]) == 10.0 and gone([]) == 10.0
+
+    def test_the_sensors_policy_is_the_one_headline_set_of_the_window_verdict(self):
+        from codegreen.cli.backends import headline_set
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import with_headline, window_excluded_providers, _measurement_cfg
+        cpu = _vprov("intel_rapl", "cpu", "counter", 1.0)
+        gpu = {**_vprov("nvidia_gpu", "gpu", "counter", 100.0), "counter_check": {"gpu0": {"reads": 1, "span_ns": 0, "counter_j": 0.0, "integral_j": 0.0}}}
+        sampler = _vsampler(providers=[cpu, gpu])
+        cps, cfg = [_vcp("enter:f:p", 0, 1.0, 1), _vcp("exit:f:p", 100_000_000, 2.0, 11)], _measurement_cfg()
+        used, unused = {"gpu_excluded": [], "gpu_unverified": []}, {"gpu_excluded": ["gpu0"], "gpu_unverified": []}
+        unverified = {"gpu_excluded": [], "gpu_unverified": ["gpu0"]}
+        assert headline_set(sampler, used) == {"package-0", "gpu0"} and headline_set(sampler, unused) == {"package-0"} == headline_set(sampler, unverified)
+        ok = {"status": "valid", "reasons": [], "detail": {}, "warnings": {}}
+        in_headline = with_headline(ok, cps, sampler, cfg, headline_set(sampler, used))
+        assert in_headline["reasons"] == ["TOTAL_BELOW_RESOLUTION"] and "nvidia_gpu" in in_headline["detail"]["TOTAL_BELOW_RESOLUTION"]
+        left_out = with_headline(in_headline, cps, sampler, cfg, headline_set(sampler, unused))
+        assert left_out["status"] == "valid" and "WINDOW_BELOW_PROVIDER_RESOLUTION" in left_out["warnings"]
+        assert window_excluded_providers(cps, sampler, cfg, headline_set(sampler, unused)) == ["nvidia_gpu"]
+        assert window_excluded_providers(cps, sampler, cfg, headline_set(sampler, used)) == []
+
+    def test_gpu_domains_and_headline(self):
+        from codegreen.cli.backends import gpu_domains, headline_domains
+        d = {"package-0": 1.0, "gpu0": 2.0, "core": 0.5}
+        assert gpu_domains(d) == ["gpu0"]
+        assert headline_domains(d, {"gpu_excluded": ["gpu0"]}) == ["package-0", "core"] and headline_domains(d, {"gpu_excluded": []}) == list(d)
+
+    def test_default_sensors_is_auto_and_init_keeps_it(self):
+        import codegreen.cli.cli as cli
+        assert json.loads((_CG_REPO / "codegreen" / "config.json").read_text())["measurement"]["default_sensors"] == "auto"
+        out = cli.generate_optimized_config({"type": "bare"}, {"intel_rapl": {"available": True}})
+        assert "default_sensors" not in out["measurement"]
+
+
+class TestSchemaVersions:
+    def test_every_document_kind_has_a_schema_version(self):
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        assert set(cfg["report"]["schemas"]) >= {"run", "measure", "project", "timeseries", "calibration", "validate", "cp_sum", "session"}
+        assert set(cfg["report"]["schemas"].values()) == {"2"}
+
+    def test_build_meta_block_reads_the_config(self):
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        assert rt.schema_version("measure") == "2"
+        meta = rt.build_meta_block(run_id="r", started_at_iso="2026-01-01T00:00:00+00:00", ended_at_iso="2026-01-01T00:00:01+00:00",
+                                   duration_total_s=1.0, hostname="h", schema="project")
+        assert meta["schema_version"] == "2"
+
+    def test_session_writes_no_file_by_default(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        s = Session("quiet").start()
+        s.stop()
+        assert not list(tmp_path.glob("codegreen_*.json"))
+
+
+class TestThrottle:
+    def test_whole_frames_only(self, monkeypatch):
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        seen: List[str] = []
+        monkeypatch.setattr(rt, "measure_checkpoint", lambda cid, t, n, *a: seen.append(f"{t}:{cid}"))
+        monkeypatch.setattr(rt, "_throttle_interval_ns", 10**12)
+        monkeypatch.setattr(rt, "_SYNC_DEVICE", None, raising=False)
+        monkeypatch.setattr(rt, "_last_frame_enter", {})
+        monkeypatch.setattr(rt, "_frame_kept", {})
+        for i in range(3):
+            rt.checkpoint(f"a{i}", "f", "enter")
+            rt.checkpoint(f"b{i}", "f", "exit")
+        assert seen == ["enter:a0", "exit:b0"]
+
+    def test_nested_frames_keep_enter_exit_balanced(self, monkeypatch):
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        seen: List[str] = []
+        monkeypatch.setattr(rt, "measure_checkpoint", lambda cid, t, n, *a: seen.append(t))
+        monkeypatch.setattr(rt, "_throttle_interval_ns", 10**12)
+        monkeypatch.setattr(rt, "_SYNC_DEVICE", None, raising=False)
+        monkeypatch.setattr(rt, "_last_frame_enter", {})
+        monkeypatch.setattr(rt, "_frame_kept", {})
+        rt.checkpoint("1", "f", "enter")
+        rt.checkpoint("2", "f", "enter")
+        rt.checkpoint("3", "f", "exit")
+        rt.checkpoint("4", "f", "exit")
+        assert seen == ["enter", "exit"]
+
+
+class TestMeasureLaunchConfig:
+    JAVA = "package a.b;\nclass Helper {}\npublic class Real {\n  public static void main(String[] a) {}\n}\n"
+
+    def test_main_class_from_the_ast_with_package(self):
+        from codegreen.cli.run_measure import _main_class
+        from codegreen.instrumentation.language_engine import LanguageEngine
+        assert _main_class(LanguageEngine(), self.JAVA, "java") == ("Real", "a.b.Real")
+
+    def test_no_public_class_fails_fast(self):
+        from codegreen.cli.run_measure import _main_class
+        from codegreen.instrumentation.language_engine import LanguageEngine
+        with pytest.raises(ValueError, match="entry class"):
+            _main_class(LanguageEngine(), "class Only {}\n", "java")
+
+    def test_c_cpp_keep_o2_from_config_and_every_language_records_the_config_flags(self):
+        from codegreen.cli.common import Language
+        from codegreen.cli.run_measure import _compile_flags
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        assert cfg["languages"]["c"]["compiler_flags"] == ["-O2"] and cfg["languages"]["cpp"]["compiler_flags"] == ["-O2"]
+        assert _compile_flags(Language.c, None) == ["-O2"] and _compile_flags(Language.cpp, ["-O0"]) == ["-O0"] and _compile_flags(Language.java, None) == []
+        assert "-O2" not in (_CG_REPO / "codegreen" / "cli" / "run_measure.py").read_text()
+
+    def test_entry_type_is_the_one_declaring_static_main(self):
+        from codegreen.cli.run_measure import _main_class
+        from codegreen.instrumentation.language_engine import LanguageEngine
+        e = LanguageEngine()
+        assert _main_class(e, "package a.b;\nclass Main {\n  public static void main(String[] a) {}\n}\n", "java") == ("Main", "a.b.Main")
+        assert _main_class(e, "public class Util {}\nclass Main {\n  static public void main(String[] a) {}\n}\n", "java") == ("Util", "Main")
+        assert _main_class(e, "public record R(int x) {\n  public static void main(String[] a) {}\n}\n", "java") == ("R", "R")
+        with pytest.raises(ValueError, match="entry class"):
+            _main_class(e, "public class P { void main() {} }\n", "java")
+
+    def test_precision_flag_is_gone(self):
+        parsed, out, err, rc = _cli_run("measure", "python", "x.py", "--precision", "high")
+        assert rc == 2 and "No such option" in _plain(out + err)
+
+
+class TestDoctorAndInit:
+    def test_counter_access_reports_every_path(self):
+        from codegreen.cli.backends import counter_access, perf_paranoid_meaning
+        names = [c["name"] for c in counter_access()]
+        assert any(n.startswith("powercap") for n in names) and "perf_event_paranoid" in names and "msr" in names
+        assert "CAP_PERFMON" in perf_paranoid_meaning(2) and "uncore" in perf_paranoid_meaning(0)
+
+    def test_denied_powercap_zone_is_reported_with_a_fix(self, tmp_path, monkeypatch):
+        import codegreen.cli.backends as be
+        zone = tmp_path / "intel-rapl:0"
+        zone.mkdir()
+        (zone / "energy_uj").write_text("1")
+        (zone / "energy_uj").chmod(0)
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        cfg["permissions"]["powercap_dir"] = str(tmp_path)
+        monkeypatch.setattr(be, "load_config", lambda *a, **k: cfg)
+        entry = next(c for c in be.counter_access() if c["name"] == "powercap intel-rapl")
+        if os.geteuid() != 0:
+            assert entry["ok"] is False and "init-sensors" in entry["fix"]
+        amd = next(c for c in be.counter_access() if c["name"] == "powercap amd_rapl")
+        assert amd["ok"] is None
+
+    def test_one_permission_group_in_config_script_and_init(self):
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        group = cfg["permissions"]["group"]
+        sh = (_CG_REPO / "install" / "setup_permissions.sh").read_text()
+        assert "permissions']['group']" in sh and 'GROUP="powercap"' not in sh and "groupadd powercap" not in sh
+        init = (_CG_REPO / "codegreen" / "cli" / "cli.py").read_text()
+        assert 'groupadd\', group' in init and "'codegreen'" not in init.split("def init_sensors")[1].split("def ")[0]
+        assert {"intel-rapl", "amd_rapl"} <= set(cfg["permissions"]["powercap_prefixes"]) and group
+
+    def test_legacy_binary_is_gone(self):
+        for rel in ("codegreen/utils/binary.py", "codegreen/instrumentation/engine.py"):
+            assert not (_CG_REPO / rel).exists()
+        for f in (_CG_REPO / "codegreen").rglob("*.py"):
+            assert "get_binary_path" not in f.read_text(), f
+        assert "bin/codegreen" not in (_CG_REPO / "setup.py").read_text()
+
+    def test_info_detailed_does_not_read_pmt(self):
+        assert "pmt" not in (_CG_REPO / "codegreen" / "cli" / "cli.py").read_text().split("def show_info")[1].split("\ndef ")[0]
+
+    def test_config_help_interval_comes_from_config(self):
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        ms = cfg["measurement"]["nemb"]["coordinator"]["measurement_interval_ms"]
+        parsed, out, err, rc = _cli_run("config", "--help")
+        assert f"default: {ms} ms" in _plain(out)
+
+
+class TestRunExecutedCounts:
+    @pytest.mark.needs_energy
+    def test_executed_counts_next_to_configured(self):
+        parsed, out, err, rc = _cli_run("run", "--json", "-n", "1", "-w", "1", "--", sys.executable, "-c", "pass", timeout=120)
+        assert parsed is not None
+        assert parsed["runs"]["warmup_runs"] == 1 and parsed["runs"]["warmup_runs_executed"] == 1 and parsed["runs"]["validation_run"] is True
+        assert parsed["meta"]["schema_version"] == "2" and parsed["meta"]["nemb_abi_version"] >= 3
+        assert "sensors" in parsed and "idle" in parsed
+
+
+class TestLauncherRound2:
+    @staticmethod
+    def _procs(marker: str):
+        import psutil
+        return [p for p in psutil.process_iter(["cmdline"]) if marker in " ".join(p.info["cmdline"] or [])]
+
+    @staticmethod
+    def _gone(marker: str, secs: float = 10.0) -> bool:
+        deadline = time.time() + secs
+        while TestLauncherRound2._procs(marker) and time.time() < deadline:
+            time.sleep(0.1)
+        return not TestLauncherRound2._procs(marker)
+
+    def test_ctrl_c_stops_the_workload(self, tmp_path):
+        import signal
+        marker = "333.71"
+        p = subprocess.Popen([sys.executable, "-c", f"from codegreen.cli.launcher import launch\nlaunch('sleep {marker}', shell=True)"],
+                             cwd=_CG_REPO, env={**os.environ, "PYTHONPATH": str(_CG_REPO)}, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            deadline = time.time() + 20
+            while not self._procs(f"sleep {marker}") and time.time() < deadline:
+                time.sleep(0.1)
+            assert self._procs(f"sleep {marker}")
+            p.send_signal(signal.SIGINT)
+            p.wait(timeout=30)
+            assert self._gone(f"sleep {marker}")
+        finally:
+            for q in [p, *self._procs(marker)]:
+                with contextlib.suppress(Exception):
+                    q.kill()
+            p.wait()
+
+    def test_temp_files_are_removed_when_popen_fails(self, tmp_path, monkeypatch):
+        import tempfile
+        from codegreen.cli import launcher
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        with pytest.raises(OSError):
+            launcher.launch(["/nonexistent/binary"])
+        assert not list(tmp_path.glob("codegreen_*"))
+        launcher.launch([sys.executable, "-c", "print(1)"])
+        assert not list(tmp_path.glob("codegreen_*"))
+
+    def test_background_processes_are_killed_after_a_normal_exit(self, monkeypatch):
+        from codegreen.cli import launcher
+        res = launcher.launch("(sleep 333.12 &) ; echo done", shell=True, timeout=30)
+        assert res.stdout.strip() == b"done" and self._gone("sleep 333.12")
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        cfg["measurement"]["launcher"]["kill_group_after_exit"] = False
+        monkeypatch.setattr(launcher, "load_config", lambda *a, **k: cfg)
+        launcher.launch("(sleep 333.13 &) ; echo done", shell=True, timeout=30)
+        assert self._procs("sleep 333.13")
+        for p in self._procs("sleep 333.13"):
+            p.kill()
+
+    def test_setsid_escapee_is_killed_with_the_tree_on_timeout(self):
+        from codegreen.cli.launcher import launch
+        res = launch("setsid sleep 333.14 & sleep 100", shell=True, timeout=1)
+        assert res.timed_out and self._gone("sleep 333.14")
+
+    def test_term_ignoring_grandchild_gets_sigkill(self):
+        from codegreen.cli.launcher import launch
+        res = launch("trap '' TERM; sleep 333.15 & wait", shell=True, timeout=1)
+        assert res.timed_out and self._gone("sleep 333.15", 15)
+
+    def test_tail_only_reads_the_tail_and_logs_keep_everything(self, tmp_path):
+        from codegreen.cli.launcher import launch
+        res = launch([sys.executable, "-c", "print('x' * 300000); print('last')"], tail_only=True, log_dir=tmp_path, tag="big")
+        assert len(res.stdout) <= 65536 and res.stdout.strip().endswith(b"last") and (tmp_path / "big.stdout").stat().st_size > 300000
+
+    def test_log_dir_is_honoured_by_a_console_backend_run(self, tmp_path, capfd):
+        from codegreen.cli.backends import _EnergyBackend
+        b = _EnergyBackend()
+        b.log_dir = tmp_path
+        b._launch([sys.executable, "-c", "print('hello console')"])
+        assert (tmp_path / "run1.stdout").read_text().strip() == "hello console" and "hello console" in capfd.readouterr().out
+
+
+_PIN_OK = sys.platform == "linux" and __import__("shutil").which("taskset") and len(os.sched_getaffinity(0)) >= 3
+
+
+class TestCoresPinning:
+    def test_self_pins_only_at_command_word_positions(self):
+        from codegreen.cli.launcher import self_pins
+        assert self_pins("taskset -c 2-3 ./a") == [("taskset", [2, 3])]
+        assert self_pins("FOO=1 taskset -c0,1 ./a") == [("taskset", [0, 1])]
+        assert self_pins("/usr/bin/numactl -C 3 ./a && ./b") == [("numactl", [3])]
+        assert self_pins("sh -c 'cd x; taskset -c 1 ./a'") == [("taskset", [1])]
+        assert self_pins("taskset 0x3 ./a") == [("taskset", None)] and self_pins("numactl --cpunodebind=0 ./a") == [("numactl", None)]
+        assert self_pins("java -jar x.jar & taskset -p -c 4-5 $!") == [("taskset", None)]
+        assert self_pins("./tool --affinity-tool taskset ./a") == [] and self_pins("/data/numactl-study/run.sh") == []
+        assert self_pins("echo 'taskset -c 1'") == [] and self_pins("java -jar x.jar") == []
+
+    def test_only_a_readable_inner_mask_that_differs_is_refused(self, monkeypatch):
+        import typer
+        from codegreen.cli.launcher import export_cores
+        monkeypatch.setenv("CODEGREEN_WORKLOAD_CPUS", "x")
+        monkeypatch.setenv("CODEGREEN_SAMPLER_CPU", "x")
+        cpu, other = sorted(os.sched_getaffinity(0))[:2]
+        assert export_cores(str(cpu), f"taskset -c {cpu} ./a") == str(cpu) and export_cores(str(cpu), "./a") == str(cpu)
+        assert export_cores(str(cpu), "taskset 0x1 ./a") == str(cpu) and export_cores(str(cpu), f"java & taskset -p -c {other} $!") == str(cpu)
+        assert export_cores(str(cpu), "./tool --affinity-tool taskset ./a") == str(cpu)
+        with pytest.raises(typer.BadParameter):
+            export_cores(str(cpu), f"taskset -c {other} ./a")
+
+    def test_sampler_cpu_rule_matches_the_native_one(self, monkeypatch):
+        from codegreen.cli import launcher
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
+        monkeypatch.setattr(launcher, "_ALLOWED", None)
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        monkeypatch.setattr(launcher, "load_config", lambda *a, **k: cfg)
+        coordinator = cfg["measurement"]["nemb"]["coordinator"]
+        assert launcher.sampler_cpu([0, 1]) == (2, "") and launcher.sampler_cpu([1, 2, 3]) == (0, "")
+        cpu, why = launcher.sampler_cpu([0, 1, 2, 3])
+        assert cpu is None and "every allowed CPU" in why
+        coordinator["sampler_cpu"] = 3
+        assert launcher.sampler_cpu([0]) == (3, "") and launcher.sampler_cpu([0, 3]) == (3, "")
+        cpu, why = launcher.sampler_cpu([3])
+        assert cpu is None and "only allowed CPU" in why
+        coordinator["sampler_cpu"] = 9
+        cpu, why = launcher.sampler_cpu([0])
+        assert cpu is None and "not in the process's allowed CPUs" in why
+        coordinator["sampler_cpu"] = None
+        assert launcher.sampler_cpu([0]) == (None, "") and launcher.sampler_cpu([0, 1, 2, 3]) == (None, "")
+        for bad in ("off", "first", -1, True):
+            coordinator["sampler_cpu"] = bad
+            with pytest.raises(ValueError, match="null"):
+                launcher.sampler_cpu([0])
+
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_a_library_in_the_workload_gets_its_sampler_cpu_only_when_its_mask_includes_it(self):
+        from codegreen.cli.launcher import launch, sampler_cpu
+        cpu = sorted(os.sched_getaffinity(0))[0]
+        spy = "import os;print(sorted(os.sched_getaffinity(0)), os.environ.get('CODEGREEN_WORKLOAD_CPUS'), os.environ['CODEGREEN_SAMPLER_CPU'])"
+        sampler, _ = sampler_cpu([cpu])
+        out = launch([sys.executable, "-c", spy], cores=str(cpu), sampler_in_child=True)
+        assert out.stdout.decode().strip() == f"{sorted({cpu, sampler})} {cpu} {sampler}" and out.warnings == {}
+        inner = launch(["taskset", "-c", str(cpu), sys.executable, "-c", spy], cores=str(cpu), sampler_in_child=True)
+        assert inner.stdout.decode().strip() == f"[{cpu}] None off" and "SAMPLER_SHARES_WORKLOAD_CPUS" in inner.warnings
+        shell = launch(f"taskset -c {cpu} {sys.executable} -c \"{spy}\"", shell=True, cores=str(cpu), sampler_in_child=True)
+        assert shell.stdout.decode().strip() == f"[{cpu}] None off" and "SAMPLER_SHARES_WORKLOAD_CPUS" in shell.warnings
+
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_a_workload_on_every_allowed_cpu_degrades_its_sampler_with_a_warning_not_an_error(self):
+        from codegreen.cli.launcher import launch
+        every = ",".join(map(str, sorted(os.sched_getaffinity(0))))
+        res = launch([sys.executable, "-c", "import os;print(os.environ['CODEGREEN_SAMPLER_CPU'])"], cores=every, sampler_in_child=True)
+        assert res.stdout.decode().strip() == "off" and "every allowed CPU" in res.warnings["SAMPLER_SHARES_WORKLOAD_CPUS"]
+
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_affinity_escape_is_warned_per_thread_and_a_confined_run_is_not(self):
+        from codegreen.cli.launcher import launch
+        cpu = sorted(os.sched_getaffinity(0))[0]
+        wide = sorted(os.sched_getaffinity(0))
+        widen = f"import os,time;os.sched_setaffinity(0,{wide});time.sleep(1.5)"
+        assert "AFFINITY_ESCAPED" in launch([sys.executable, "-c", widen], cores=str(cpu), poll_s=0.1).warnings
+        thread = f"import os,threading,time;t=threading.Thread(target=lambda:(os.sched_setaffinity(0,{wide}),time.sleep(1.5)));t.start();t.join()"
+        assert "AFFINITY_ESCAPED" in launch([sys.executable, "-c", thread], cores=str(cpu), poll_s=0.1).warnings
+        assert launch([sys.executable, "-c", "import time;time.sleep(1)"], cores=str(cpu), poll_s=0.1).warnings == {}
+
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_confine_parent_keeps_launch_working_and_leaves_the_workload_cpus(self):
+        code = ("import os,sys\nfrom codegreen.cli import launcher\ncpu = sorted(os.sched_getaffinity(0))[0]\n"
+                "launcher.confine_parent(str(cpu))\nassert cpu not in os.sched_getaffinity(0)\n"
+                "res = launcher.launch([sys.executable, '-c', 'import os;print(sorted(os.sched_getaffinity(0)))'], cores=str(cpu))\n"
+                "print(res.stdout.decode().strip() == f'[{cpu}]')\n")
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, cwd=_CG_REPO, env={**os.environ, "PYTHONPATH": str(_CG_REPO)})
+        assert p.stdout.strip().endswith("True"), p.stderr
+
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_confine_parent_leaves_the_workload_cpus_after_the_library_narrowed_the_process_to_them(self):
+        code = ("import os\nfrom codegreen.cli import launcher\ncpus = sorted(os.sched_getaffinity(0))[:2]\ncores = ','.join(map(str, cpus))\n"
+                "launcher.export_cores(cores)\nos.sched_setaffinity(0, cpus)\n"  # what the in-process library does to every thread but its sampler
+                "launcher.confine_parent(cores)\nprint(not set(cpus) & os.sched_getaffinity(0))\n")
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, cwd=_CG_REPO, env={**os.environ, "PYTHONPATH": str(_CG_REPO)})
+        assert p.stdout.strip().endswith("True"), p.stderr
+
+    def test_missing_pin_command_is_a_bad_parameter(self, monkeypatch):
+        import shutil, typer
+        from codegreen.cli.launcher import export_cores
+        monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+        with pytest.raises(typer.BadParameter, match="needs taskset"):
+            export_cores("0")
+
+
+class TestSessionAndSchemaRound2:
+    def test_session_has_its_own_schema_kind(self, tmp_path):
+        s = Session("k", save_to_file=False).start()
+        meta = s.stop()["meta"]
+        assert meta["schema_version"] == json.loads((_CG_REPO / "codegreen" / "config.json").read_text())["report"]["schemas"]["session"]
+
+    def test_save_to_file_true_without_a_destination_fails_loud(self):
+        with pytest.raises(ValueError, match="output_dir"):
+            Session("loud", save_to_file=True)
+
+    def test_output_dir_tilde_is_expanded(self, tmp_path, monkeypatch):
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        cfg["session"]["output_dir"] = "~/cg_out"
+        monkeypatch.setattr(rt, "load_config", lambda *a, **k: cfg)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        s = Session("tilde")
+        assert s._output_file.startswith(str(tmp_path / "cg_out")) and s._save_to_file
+        s.start().stop()
+
+_RT = "codegreen.instrumentation.language_runtimes.python.codegreen_runtime"
+
+
+def _fake_nemb(dest: Path, abi: int, version: Optional[str]) -> Path:
+    """A shared library exporting only the version symbols the loader checks."""
+    import shutil
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("no C compiler")
+    dest.mkdir(parents=True, exist_ok=True)
+    src = dest / "fake.c"
+    src.write_text(f"int nemb_abi_version(void){{return {abi};}}\n" +
+                   (f'const char* nemb_version(void){{return "{version}";}}\n' if version else ""))
+    lib = dest / "libcodegreen-nemb.so"
+    subprocess.run([cc, "-shared", "-fPIC", "-o", str(lib), str(src)], check=True)
+    return lib
+
+
+class TestNembCore:
+    """ABI 5 core: one checked loader, per-provider validity, gaps, minimum readings, the session registry."""
+
+    @staticmethod
+    def _rt():
+        import importlib
+        return importlib.import_module(_RT)
+
+    def test_real_library_matches_runtime_abi_and_version(self):
+        rt = self._rt()
+        lib = rt.load_nemb_library()
+        if lib is None:
+            pytest.skip("no libcodegreen-nemb on this host")
+        lib.nemb_version.restype = rt.c_char_p
+        assert lib.nemb_abi_version() == rt.NEMB_ABI_VERSION == 5
+        version, _, build_id = lib.nemb_version().decode().partition("+")
+        assert version == rt._runtime_version() and len(build_id) == 12
+        assert rt.nemb_source_build_id() in (None, build_id)
+        assert not hasattr(rt, "_find_nemb_library")
+
+    @pytest.mark.parametrize("abi,version", [(4, "match"), (5, "9.9.9"), (5, None)])
+    @pytest.mark.parametrize("origin", ["package", "env"])
+    def test_loader_fails_loud_on_mismatch_from_any_path(self, tmp_path, monkeypatch, origin, abi, version):
+        rt = self._rt()
+        from codegreen.cli import backends  # imported (it loads the config) before _package_file is pointed at a temporary package
+        rt.load_config()
+        version = rt._runtime_version() if version == "match" else version
+        pkg = tmp_path / "pkg"
+        (pkg / "lib").mkdir(parents=True)
+        monkeypatch.setattr(rt, "_package_file", lambda name: pkg / name)
+        monkeypatch.delenv("CODEGREEN_LIB_PATH", raising=False)
+        _fake_nemb(pkg / "lib" if origin == "package" else tmp_path / "env", abi, version)
+        if origin == "env":
+            monkeypatch.setenv("CODEGREEN_LIB_PATH", str(tmp_path / "env"))
+        with pytest.raises(rt.NEMBVersionMismatch, match="NEMB_VERSION_MISMATCH"):
+            rt.load_nemb_library()
+        with pytest.raises(rt.NEMBVersionMismatch, match="NEMB_VERSION_MISMATCH"):  # the CLI loads through the same function
+            backends._NEMBBackend()._load()
+
+    def test_loader_order_and_match(self, tmp_path, monkeypatch):
+        rt = self._rt()
+        pkg = tmp_path / "pkg"
+        monkeypatch.setattr(rt, "_package_file", lambda name: pkg / name)
+        monkeypatch.setenv("CODEGREEN_LIB_PATH", str(tmp_path / "env"))
+        _fake_nemb(tmp_path / "env", 5, "0.0.1")
+        with pytest.raises(rt.NEMBVersionMismatch):  # CODEGREEN_LIB_PATH is consulted when nothing is package-relative
+            rt.load_nemb_library()
+        _fake_nemb(pkg / "lib", 5, rt._runtime_version())
+        assert rt.load_nemb_library() is not None  # the matching package-relative library wins over the stale one in the env path
+        monkeypatch.setenv("CODEGREEN_LIB_PATH", str(tmp_path / "none"))
+        monkeypatch.setattr(rt, "_package_file", lambda name: tmp_path / "empty" / name)
+        if not any(Path(d, n).is_file() for d in ("/usr/local/lib", "/usr/lib") for n in rt.NEMB_LIBRARY_NAMES):
+            assert rt.load_nemb_library() is None
+
+    def test_provider_lost_is_a_domain_scoped_warning_not_a_failure(self):
+        rt = self._rt()
+        gpu = _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, lost=True, lost_ns=300_000_000, last_ns=100_000_000,
+                     domains=["gpu0", "gpu1"])
+        sampler = _vsampler(providers=[_vprov(), gpu], failed_reads=7, partial_readings=7)
+        v = TestValidity._check(sampler=sampler)
+        assert v["status"] == "valid" and "PROVIDER_STALLED" not in v["detail"]
+        assert "gpu0" in v["warnings"]["PROVIDER_LOST"] and "gpu1" in v["warnings"]["PROVIDER_LOST"] and "nvidia_gpu" in v["warnings"]["PROVIDER_LOST"]
+        assert "PROVIDER_READ_FAILED" in v["warnings"]  # the failed reads stay reported next to it
+        r = rt.run_validity([5.0], 2.0, sampler, rt._measurement_cfg())
+        assert r["status"] == "valid" and "PROVIDER_LOST" in r["warnings"]
+        assert "PROVIDER_LOST" not in TestValidity._check()["warnings"]
+        merged = rt._merge_samplers([sampler, _vsampler(providers=[_vprov(), _vprov("nvidia_gpu", "gpu", domains=["gpu1", "gpu2"])])])
+        g = [p for p in merged["providers"] if p["name"] == "nvidia_gpu"][0]
+        assert g["lost"] and g["domains"] == ["gpu0", "gpu1", "gpu2"] and g["lost_ns"] == 300_000_000
+
+    def test_concurrent_measurement_warning(self):
+        peers = [{"pid": 123, "name": "other"}]
+        v = TestValidity._check(sampler=_vsampler(concurrent_sessions=peers))
+        assert v["status"] == "valid" and "123" in v["warnings"]["CONCURRENT_MEASUREMENT"]
+        assert "CONCURRENT_MEASUREMENT" in self._rt().run_validity([5.0], 2.0, _vsampler(concurrent_sessions=peers), self._rt()._measurement_cfg())["warnings"]
+
+    def test_function_spanning_a_gap_is_gap_spanned(self):
+        rt = self._rt()
+        cps = [_vcp("enter:f:A", 0, 0.0, 10), _vcp("exit:f:B", 100_000_000, 1.0, 30),
+               _vcp("enter:g:C", 100_000_000, 1.0, 31), _vcp("exit:g:D", 200_000_000, 2.0, 60)]
+        ev = rt._checkpoint_events(cps, {"A", "B", "C", "D"})
+
+        def replay(gaps, events=ev):
+            data: Dict = {}
+            rt._replay_checkpoint_events(events, data, gaps)
+            return data
+        assert not any("gap_spanned" in d for d in replay([20]).values())  # a gap strictly inside f's window is harmless: cumulative counter
+        assert not any("gap_spanned" in d for d in replay([9, 61]).values())  # outside both windows
+        data = replay([10])  # a gap at f's enter marker
+        assert data["f"]["gap_spanned"] and "gap_spanned" not in data["g"]
+        assert replay([30])["f"]["gap_spanned"]  # at its exit marker
+        data = replay([31])
+        assert data["g"]["gap_spanned"] and "gap_spanned" not in data["f"]
+        cfg = rt._measurement_cfg()
+        assert rt.function_quality(replay([10])["f"], 1e6, cfg) == "gap_spanned"
+        assert rt.function_quality(replay([10])["g"], 1e6, cfg) == "measured"
+        assert rt.function_quality({**replay([10])["f"], "time_ns": 10}, 1e6, cfg) == "below_resolution"
+
+    def test_gap_indices_are_per_process_after_a_merge(self):
+        rt = self._rt()
+        mine = [_vcp("enter:f:A", 0, 0.0, 10), _vcp("exit:f:B", 100_000_000, 1.0, 30)]
+        merged = rt._merge_samplers([{**_vsampler(gap_indices=[10]), "pid": 1}, {**_vsampler(gap_indices=[30]), "pid": 2}])
+        assert merged["gap_indices"] == {"1": [10], "2": [30]}
+        data: Dict = {}
+        rt._replay_checkpoint_events(rt._checkpoint_events(mine, {"A", "B"}, source="2"), data, merged["gap_indices"])
+        assert data["f"]["gap_spanned"]  # pid 2's gap at 30 is f's exit marker
+        data = {}
+        rt._replay_checkpoint_events(rt._checkpoint_events(mine, {"A", "B"}, source="1"), data, merged["gap_indices"])
+        assert data["f"]["gap_spanned"]  # pid 1's gap at 10 is f's enter marker
+        data = {}
+        rt._replay_checkpoint_events(rt._checkpoint_events(mine, {"A", "B"}, source="3"), data, merged["gap_indices"])
+        assert "gap_spanned" not in data["f"]  # indices of other processes never apply
+
+    def test_provider_clamped_marker_makes_the_call_provider_lost(self):
+        rt = self._rt()
+        cps = [_vcp("enter:f:A", 0, 0.0, 10), {**_vcp("exit:f:B", 100_000_000, 1.0, 30), "provider_clamped": ["nvidia_gpu"]},
+               _vcp("enter:g:C", 100_000_000, 1.0, 31), _vcp("exit:g:D", 200_000_000, 2.0, 60)]
+        data: Dict = {}
+        rt._replay_checkpoint_events(rt._checkpoint_events(cps, {"A", "B", "C", "D"}), data, [10])
+        cfg = rt._measurement_cfg()
+        assert rt.function_quality(data["f"], 1e6, cfg) == "provider_lost"  # wins over gap_spanned
+        assert rt.function_quality(data["g"], 1e6, cfg) == "measured"
+
+    def test_window_verdict_swaps_only_the_headline_input(self):
+        rt = self._rt()
+        domains = {"cpu": {"package-0"}, "gpu": {"gpu0"}}
+        updates = {"cpu": 12.0, "gpu": 1.0}
+        assert rt.window_verdict(updates, domains, {"package-0"}, 5) == ([], ["gpu"])
+        assert rt.window_verdict(updates, domains, {"package-0", "gpu0"}, 5) == (["gpu"], [])
+        assert rt.window_verdict({"cpu": 2.0, "gpu": 9.0}, domains, {"package-0"}, 5) == (["cpu"], [])
+
+    def test_below_resolution_non_headline_provider_leaves_per_function_energy(self):
+        rt = self._rt()
+        cps = [{**_vcp("enter:f:A", 0, 3.0, 1), "provider_j": {"intel_rapl": 1.0, "nvidia_gpu": 2.0}},
+               {**_vcp("exit:f:B", 121_000_000, 9.0, 13), "provider_j": {"intel_rapl": 2.0, "nvidia_gpu": 7.0}}]
+        gpu = _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0)
+        sampler = _vsampler(providers=[_vprov(), gpu])
+        excluded = rt.window_excluded_providers(cps, sampler, rt._measurement_cfg())
+        assert excluded == ["nvidia_gpu"]
+        out = rt.exclude_providers(cps, excluded)
+        assert [m["joules"] for m in out] == [1.0, 2.0] and cps[0]["joules"] == 3.0
+        data: Dict = {}
+        rt._replay_checkpoint_events(rt._checkpoint_events(out, {"A", "B"}), data)
+        assert data["f"]["inclusive_uj"] == 1_000_000  # the CPU's joule, not the GPU's five
+        assert rt.window_excluded_providers(cps, _vsampler(providers=[_vprov()]), rt._measurement_cfg()) == []
+
+    def test_minimum_window_counts_provider_updates(self):
+        rt = self._rt()
+        cfg = rt._measurement_cfg()
+        assert cfg["min_window_updates"] == 5 and "min_window_samples" not in cfg and cfg["min_run_updates"] >= cfg["min_window_updates"]
+
+        def v(window_ns, **kw):
+            cps = [_vcp("enter:main:E", 0, 1.0, 1), _vcp("exit:main:X", window_ns, 9.0, 41)]
+            return TestValidity._check(cps=cps, sampler=_vsampler(**kw))
+        assert v(50_000_000)["status"] == "valid"  # 5 updates of the 10 ms resolution
+        assert "TOTAL_BELOW_RESOLUTION" in v(49_000_000)["detail"]
+        gpu = [_vprov(), _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0)]
+        short = v(121_000_000, providers=gpu)  # headline CPU: 12.1 updates; NVML (100 ms): 1.2 updates, not headline
+        assert short["status"] == "valid" and "nvidia_gpu" in short["warnings"]["WINDOW_BELOW_PROVIDER_RESOLUTION"]
+        assert "WINDOW_BELOW_PROVIDER_RESOLUTION" not in v(500_000_000, providers=gpu)["warnings"]
+        assert "TOTAL_BELOW_RESOLUTION" in v(30_000_000, providers=gpu)["detail"]  # a headline provider below the minimum is fatal
+        lost = [_vprov(), _vprov("nvidia_gpu", "gpu", "integrated_power", 100.0, lost=True)]
+        assert v(50_000_000, providers=lost)["status"] == "valid"  # a lost provider is not in the total
+
+    @staticmethod
+    def _holder(path: Path) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, "-c",
+                              "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o644)\n"
+                              "fcntl.flock(fd,fcntl.LOCK_EX)\nos.write(fd,b'%d\\nholder\\n'%os.getpid())\nprint('ready',flush=True)\ntime.sleep(60)",
+                              str(path)], stdout=subprocess.PIPE, text=True)
+        assert p.stdout.readline().strip() == "ready"
+        return p
+
+    def test_live_sessions_is_flock_liveness(self, tmp_path, monkeypatch):
+        rt = self._rt()
+        cfg = rt.load_config()
+        cfg["measurement"]["nemb"].update(session_registry_mechanism="flock", session_registry_dir=str(tmp_path),
+                                          session_registry_fallback_dir="${CG_UNSET_VAR_X}/y")
+        monkeypatch.setattr(rt, "load_config", lambda: cfg)
+        monkeypatch.delenv("CODEGREEN_RUN_ID", raising=False)
+        assert rt.live_sessions() == []
+        (tmp_path / "stale.lock").write_text("99999\nstale\n")  # a killed session's file: nobody holds its lock
+        assert rt.live_sessions() == []
+        holder = self._holder(tmp_path / "live.lock")
+        try:
+            assert rt.live_sessions() == [{"pid": holder.pid, "name": "holder", "run_id": ""}]
+            monkeypatch.setenv("CODEGREEN_RUN_ID", "other")
+            assert len(rt.live_sessions()) == 1
+        finally:
+            holder.kill()
+            holder.wait()
+        assert rt.live_sessions() == []  # liveness died with the process: no stale entry after a kill
+        me = tmp_path / "me.lock"
+        fd = os.open(me, os.O_CREAT | os.O_RDWR)
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, f"{os.getpid()}\nme\n".encode())
+        try:
+            assert rt.live_sessions() == [] and [s["pid"] for s in rt.live_sessions(include_self=True)] == [os.getpid()]
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _socket_peer(name: str):
+        import socket
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind("\0" + name)
+        return sock
+
+    @pytest.mark.skipif(not Path("/proc/net/unix").is_file(), reason="abstract sockets need Linux")
+    def test_live_sessions_reads_abstract_sockets_and_filters_peers(self, monkeypatch):
+        rt = self._rt()
+        monkeypatch.delenv("CODEGREEN_RUN_ID", raising=False)
+        cfg = rt.load_config()
+        cfg["measurement"]["nemb"]["session_registry_mechanism"] = "auto"
+        monkeypatch.setattr(rt, "load_config", lambda: cfg)
+        me, start = os.getpid(), rt._proc_stat(os.getpid())[1]
+        # The ancestry is the test's own: pytest's real parent is init when its launcher exited (a nohup run), and the
+        # registry never counts init as an ancestor, so the real parent made the result depend on how pytest was started.
+        ppid, real = 4194003, rt._proc_stat
+        monkeypatch.setattr(rt, "_proc_stat", lambda pid: (ppid, start) if pid == me else (1, 5) if pid == ppid else real(pid))
+        socks = [self._socket_peer(f"codegreen-session/r1-{me}/{me}/{start}/1"),  # this process
+                 self._socket_peer(f"codegreen-session/r1-{me}/{ppid}/5/1"),  # an ancestor
+                 self._socket_peer(f"codegreen-session/r2-{me}/4194000/1/1"),  # a pid that is not visible: kept
+                 self._socket_peer(f"codegreen-session/r3-{me}/1/{rt._proc_stat(1)[1] + 7}/1"),  # pid reuse: start time differs
+                 self._socket_peer(f"codegreen-session/mine-{me}/4194001/1/1")]
+        try:
+            def ours(found):
+                return [s for s in found if s["pid"] in {me, ppid, 1, 4194000, 4194001} and s["run_id"].endswith(f"-{me}")]
+            assert sorted(s["pid"] for s in ours(rt.live_sessions())) == [4194000, 4194001]
+            assert {s["pid"] for s in ours(rt.live_sessions(include_self=True))} == {me, ppid, 4194000, 4194001}
+            monkeypatch.setenv("CODEGREEN_RUN_ID", f"mine-{me}")  # a peer of this run is not a competing measurement
+            assert [s["pid"] for s in ours(rt.live_sessions())] == [4194000]
+            assert 4194001 in {s["pid"] for s in ours(rt.live_sessions(include_self=True))}
+        finally:
+            for sock in socks:
+                sock.close()
+
+    def test_run_id_lives_in_memory_and_cli_children_get_the_clis_own(self, monkeypatch):
+        rt = self._rt()
+        monkeypatch.delenv("CODEGREEN_RUN_ID", raising=False)
+        if rt.load_nemb_library() is None:
+            pytest.skip("no libcodegreen-nemb on this host")
+        rt._get_nemb_client()
+        assert "CODEGREEN_RUN_ID" not in os.environ and len(rt._own_run_id()) == 16  # the library never writes the environment
+        assert rt._own_run_id() == rt._own_run_id()
+        from codegreen.cli.common import child_env
+        own = rt._own_run_id()
+        a, b = child_env()["CODEGREEN_RUN_ID"], child_env({"X": "1"})
+        assert a == own and b["X"] == "1" and b["CODEGREEN_RUN_ID"] == a  # the CLI's own run, so a child never lists its parent's session as competing
+        assert "CODEGREEN_RUN_ID" not in os.environ and child_env(run_id="x")["CODEGREEN_RUN_ID"] == "x"
+
+    def test_the_launcher_alone_builds_the_child_env(self):
+        read = lambda rel: (_CG_REPO / "codegreen" / "cli" / rel).read_text()
+        assert "child_env(env)" in read("launcher.py")
+        assert [rel for rel in ("run_measure.py", "project.py", "validate.py", "backends.py") if "child_env(" in read(rel)] == []
+        assert "run_id)" in read("calibrate.py")  # the idle probe's helper sampler: a process of the probe's own run, not a launched workload
+
+    @pytest.mark.parametrize("registry,code", [({"mechanism": "none", "shared": False, "dir": ""}, "REGISTRY_UNAVAILABLE"),
+                                               ({"mechanism": "flock", "shared": False, "dir": "/tmp/x"}, "REGISTRY_PER_USER")])
+    def test_registry_warnings(self, registry, code):
+        v = TestValidity._check(sampler=_vsampler(registry=registry))
+        assert v["status"] == "valid" and code in v["warnings"]
+        assert not {"REGISTRY_UNAVAILABLE", "REGISTRY_PER_USER"} & set(TestValidity._check()["warnings"])
+        assert not {"REGISTRY_UNAVAILABLE", "REGISTRY_PER_USER"} & set(TestValidity._check(sampler=_vsampler(registry=None))["warnings"])
+
+    def test_loader_rejects_a_stale_build_and_warns_when_env_is_shadowed(self, tmp_path, monkeypatch):
+        rt = self._rt()
+        root = tmp_path / "src"
+        (root / "codegreen" / "measurement" / "src").mkdir(parents=True)
+        (root / "codegreen" / "measurement" / "include").mkdir()
+        (root / "codegreen" / "measurement" / "src" / "a.cpp").write_text("int a;")
+        (root / "pyproject.toml").write_text("")
+        pkg = root / "codegreen"
+        monkeypatch.setattr(rt, "_package_file", lambda name: pkg / name)
+        monkeypatch.delenv("CODEGREEN_LIB_PATH", raising=False)
+        build = rt.nemb_source_build_id()
+        assert build and len(build) == 12
+        stale = _fake_nemb(pkg / "lib", 5, f"{rt._runtime_version()}+{'0' * 12}")
+        with pytest.raises(rt.NEMBVersionMismatch, match="NEMB_VERSION_MISMATCH"):  # built from other sources
+            rt.load_nemb_library()
+        stale.unlink()
+        (pkg / "lib" / "fake.c").unlink()
+        fresh = tmp_path / "fresh"
+        _fake_nemb(fresh / "lib", 5, f"{rt._runtime_version()}+{build}")
+        monkeypatch.setattr(rt, "_package_file", lambda name: fresh / name)
+        (fresh / "measurement").symlink_to(pkg / "measurement")
+        (tmp_path / "pyproject.toml").write_text("")
+        assert rt.load_nemb_library() is not None
+        (pkg / "measurement" / "src" / "a.cpp").write_text("int b;")
+        rt._source_digest.cache_clear()
+        assert rt.nemb_source_build_id() != build  # an edited source changes the id the library must carry
+        _fake_nemb(tmp_path / "env", 5, rt._runtime_version())
+        monkeypatch.setenv("CODEGREEN_LIB_PATH", str(tmp_path / "env"))
+        rt._source_digest.cache_clear()
+        shadow = tmp_path / "shadow"
+        _fake_nemb(shadow / "lib", 5, f"{rt._runtime_version()}+{rt.nemb_source_build_id()}")
+        (shadow / "measurement").symlink_to(pkg / "measurement")
+        monkeypatch.setattr(rt, "_package_file", lambda name: shadow / name)
+        with pytest.warns(RuntimeWarning, match="shadowed"):
+            rt.load_nemb_library()
+
+    def test_installed_package_ignores_source_tree_lib_dirs(self, tmp_path, monkeypatch):
+        rt = self._rt()
+        site = tmp_path / "site"
+        pkg = site / "codegreen"
+        pkg.mkdir(parents=True)
+        _fake_nemb(site / "lib", 5, rt._runtime_version())  # a sibling lib/ that is not this package's
+        monkeypatch.setattr(rt, "_package_file", lambda name: pkg / name)
+        monkeypatch.delenv("CODEGREEN_LIB_PATH", raising=False)
+        if not any(Path(d, n).is_file() for d in ("/usr/local/lib", "/usr/lib") for n in rt.NEMB_LIBRARY_NAMES):
+            assert rt.load_nemb_library() is None
+        (site / "pyproject.toml").write_text("")
+        assert rt.load_nemb_library() is not None
+
+    @pytest.mark.needs_energy
+    @pytest.mark.parametrize("mechanism", ["flock", "abstract_socket"])
+    def test_real_sampler_reports_registry_and_concurrent_sessions(self, tmp_path, mechanism):
+        if mechanism == "abstract_socket" and not Path("/proc/net/unix").is_file():
+            pytest.skip("abstract sockets need Linux")
+        reg = tmp_path / "reg"
+        reg.mkdir()
+        cfg = tmp_path / "config.json"
+        cfg.write_text(json.dumps({"measurement": {"nemb": {"session_registry_dir": str(reg), "session_registry_mechanism":
+                                                            "flock" if mechanism == "flock" else "auto"}}}))
+        holder, sock = None, None
+        if mechanism == "flock":
+            holder = self._holder(reg / "holder.lock")
+            peer = holder.pid
+        else:
+            peer = 4194002
+            sock = self._socket_peer(f"codegreen-session/other-run-{os.getpid()}/{peer}/1/1")
+        try:
+            p = subprocess.run([sys.executable, "-c",
+                                f"import json\nfrom {_RT} import _get_nemb_client, live_sessions\n"
+                                "c = _get_nemb_client()\nr = c.get_final_measurements()['sampler']\n"
+                                "print(json.dumps([r, live_sessions(include_self=True)]))"],
+                               capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "PYTHONPATH": str(_CG_REPO), "CODEGREEN_CONFIG": str(cfg)})
+            sampler, live = json.loads(p.stdout.splitlines()[-1])
+        finally:
+            if holder:
+                holder.kill()
+                holder.wait()
+            if sock:
+                sock.close()
+        assert sampler["registry"]["mechanism"] == mechanism
+        assert sampler["registry"]["shared"] is (mechanism == "abstract_socket" or sampler["registry"]["shared"])
+        assert peer in {c["pid"] for c in sampler["concurrent_sessions"]}
+        assert peer in {s["pid"] for s in live}
+        assert sampler["gap_threshold_ns"] == 2 * sampler["interval_ms_max"] * 1_000_000
+        assert all(p_["lost"] is False for p_ in sampler["providers"]) and sampler["sampler_cpu"] is None and sampler["warnings"] == {}
+
+    def test_removed_and_renamed_config_keys_are_reported_together(self, tmp_path, monkeypatch):
+        rt = self._rt()
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({"developer": {}, "paths": {}, "performance": {}, "security": {},
+                                   "instrumentation": {"checkpoint_strategy": 1, "language_specific": {}, "track_invocations": True, "track_threads": True},
+                                   "measurement": {"report": {"validity": {"min_window_samples": 2}, "run_id_bytes": 8, "schema_version": "1"},
+                                                   "nemb": {"enabled": True, "timing": {}, "accuracy": {}, "coordinator": {"cross_validation": True}}}}))
+        monkeypatch.setenv("CODEGREEN_CONFIG", str(cfg))
+        with pytest.raises(ValueError) as e:
+            rt._measurement_cfg()
+        msg = str(e.value)
+        assert all(f"'{p}'" in msg for p, _ in rt.REMOVED_CONFIG_KEYS) and "min_window_updates" in msg and "report.schemas" in msg
+        assert [p for p, _ in rt.REMOVED_CONFIG_KEYS] == [
+            "developer", "paths", "performance", "security", "instrumentation.checkpoint_strategy", "instrumentation.language_specific",
+            "instrumentation.track_invocations", "instrumentation.track_threads", "measurement.nemb.enabled",
+            "measurement.nemb.coordinator.cross_validation", "measurement.nemb.timing", "measurement.nemb.accuracy",
+            "measurement.report.run_id_bytes", "measurement.report.schema_version", "measurement.report.validity.min_window_samples"]
+        native = (_CG_REPO / "codegreen" / "measurement" / "src" / "nemb" / "config_loader.cpp").read_text()
+        assert re.findall(r'^    \{"([^"]+)", "([^"]+)"\},$', native[native.index("REMOVED_KEYS[]"):], re.M)[:len(rt.REMOVED_CONFIG_KEYS)] == list(rt.REMOVED_CONFIG_KEYS)
+        bundled = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
+        assert not any(rt._config_has(bundled, p) for p, _ in rt.REMOVED_CONFIG_KEYS)
+
+    def test_sampler_warnings_reach_validity(self):
+        v = TestValidity._check(sampler=_vsampler(warnings={"SAMPLER_SHARES_WORKLOAD_CPUS": "sampler_cpu 7 is not in the allowed CPUs"}))
+        assert v["status"] == "valid" and "7" in v["warnings"]["SAMPLER_SHARES_WORKLOAD_CPUS"]
+        rt = self._rt()
+        merged = rt._merge_samplers([_vsampler(), _vsampler(warnings={"SAMPLER_SHARES_WORKLOAD_CPUS": "x"})])
+        assert merged["warnings"] == {"SAMPLER_SHARES_WORKLOAD_CPUS": "x"}
+
+    @pytest.mark.needs_energy
+    @pytest.mark.parametrize("env,pinned,warned", [({"CODEGREEN_SAMPLER_CPU": "100000"}, False, True),
+                                                   ({"CODEGREEN_SAMPLER_CPU": "off"}, False, False)])
+    def test_real_sampler_degrades_instead_of_failing_init(self, env, pinned, warned):
+        p = subprocess.run([sys.executable, "-c",
+                            f"import json\nfrom {_RT} import _get_nemb_client\n"
+                            "print(json.dumps(_get_nemb_client().get_final_measurements()['sampler']))"],
+                           capture_output=True, text=True, timeout=60, env={**os.environ, "PYTHONPATH": str(_CG_REPO), **env})
+        sampler = json.loads(p.stdout.splitlines()[-1])
+        assert sampler["sampler_cpu"] is None and ("SAMPLER_SHARES_WORKLOAD_CPUS" in sampler["warnings"]) is warned
+
+
+class TestCalibrationChildSampler:
+    def test_the_helper_sampler_gets_the_probe_run_id_through_the_launcher_env(self):
+        import psutil
+        from codegreen.cli.calibrate import child_sampler
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        if rt.load_nemb_library() is None or rt._get_nemb_client().lib is None:
+            pytest.skip("no libcodegreen-nemb on this host")
+        with child_sampler():
+            child = psutil.Process().children()[-1]
+            assert child.environ()["CODEGREEN_RUN_ID"] == rt._own_run_id() != ""
+            assert all(p["pid"] != child.pid for p in rt.live_sessions())  # a session of the probe's own run is not a peer
+
+
+def _probe_sum(name, calls, incl_uj, excl_uj, wall_ns, split, we=None):
+    """A CG_CP_SUM v2 record of a probe aggregate; split is {provider: (incl_uj, excl_uj)}, W_E (J) equal to the raw deltas unless we=None."""
+    return {"schema_version": "2", "pid": 1, "os_tid": 1, "thread_name": "main", "name": name, "file": "", "line": None, "calls": calls,
+            "child_calls": 0, "incl_wall_ns": wall_ns, "excl_wall_ns": wall_ns, "incl_cpu_ns": wall_ns, "excl_cpu_ns": wall_ns,
+            "excl_we_j": None if we is None else excl_uj / 1e6, "excl_wt_ns": wall_ns, "incl_we_j": None if we is None else incl_uj / 1e6,
+            "incl_wt_ns": wall_ns, "incl_uj_raw": incl_uj, "excl_uj_raw": excl_uj, "cpu_unresolved_calls": 0, "root_thread": True,
+            "provider_uj": {p: {"incl": i, "excl": e, "incl_we_j": None if we is None else i / 1e6, "excl_we_j": None if we is None else e / 1e6}
+                            for p, (i, e) in split.items()}}
+
+
+def _probe_block():
+    """Probe of main (cpu 2 J + gpu 1 J, the call tree f inside it) as NEMB's aggregate reports it, over a window of two correlated markers."""
+    def wm(kind, ts, cpu, gpu, ri):
+        return {**_vcp(f"{kind}:__probe_window__:w", ts, cpu + gpu, ri), "provider_j": {"intel_rapl": cpu, "nvidia_gpu": gpu}}
+    return {"mode": "aggregate", "thread_cpu": True, "process_cpu": True, "peak_threads": 1, "providers": ["intel_rapl", "nvidia_gpu"],
+            "window": [wm("enter", 0, 1.0, 0.5, 1), wm("exit", 500_000_000, 3.0, 1.5, 41)],
+            "sums": [_probe_sum("main:E", 1, 3_000_000, 1_200_000, 50, {"intel_rapl": (2_000_000, 800_000), "nvidia_gpu": (1_000_000, 400_000)}, we=1),
+                     _probe_sum("f:F", 2, 1_800_000, 1_800_000, 30, {"intel_rapl": (1_200_000, 1_200_000), "nvidia_gpu": (600_000, 600_000)}, we=1)]}
+
+
+class TestProbeAggregateReports:
+    SAMPLER = staticmethod(lambda: _vsampler(providers=[_vprov(), _vprov("nvidia_gpu", "gpu", counter_check={"gpu0": {"reads": 1, "span_ns": 0, "counter_j": 0.0, "integral_j": 0.0}})]))
+
+    def test_gpu_exclusion_applies_to_records_and_window_of_the_aggregate(self):
+        from codegreen.cli.backends import policy_gone, without_providers_probe
+        p = without_providers_probe(_probe_block(), policy_gone(self.SAMPLER(), {"gpu_excluded": ["gpu0"]}))
+        main, f = p["sums"]
+        assert (main["incl_uj_raw"], main["excl_uj_raw"], f["excl_uj_raw"]) == (2_000_000, 800_000, 1_200_000)
+        assert main["incl_we_j"] == pytest.approx(2.0) and main["excl_we_j"] == pytest.approx(0.8) and list(main["provider_uj"]) == ["intel_rapl"]
+        assert [m["joules"] for m in p["window"]] == [1.0, 3.0]
+        kept = without_providers_probe(_probe_block(), policy_gone(self.SAMPLER(), {"gpu_excluded": []}))
+        assert kept["sums"][0]["incl_uj_raw"] == 3_000_000 and [m["joules"] for m in kept["window"]] == [1.5, 4.5]
+
+    def test_measure_report_of_an_aggregate_has_per_function_energy_total_and_a_stated_timeline_limit(self):
+        import types
+        from codegreen.cli.run_measure import _build_comprehensive_json, TIMELINE_NEEDS_EVENTS
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import measurement_validity, _measurement_cfg
+        pts = [types.SimpleNamespace(id=i, type="function_enter", name=i, line=1, column=0, context="", insertion_mode="before") for i in ("E", "F")]
+        probe = _probe_block()
+        v = measurement_validity(probe["window"], _vsampler(), {}, _measurement_cfg(), probe["peak_threads"])
+        out = _build_comprehensive_json(types.SimpleNamespace(instrumentation_points=pts, optimization_suggestions=[]),
+                                        {"success": True, "output": "", "checkpoints": [], "probe": probe, "sampler": _vsampler(), "validity": v},
+                                        "x = 1\n", Path("t.py"), "python", "fine")
+        f, m = out["per_function_energy"]["f"], out["per_function_energy"]["main"]
+        assert f["calls"] == 2 and f["inclusive_j"] == pytest.approx(1.8) and m["exclusive_j"] == pytest.approx(1.2)
+        assert out["summary"]["total_energy_j"] == pytest.approx(3.0) and out["summary"]["checkpoint_count"] == 6 and out["summary"]["energy_by_provider"] == \
+            {"intel_rapl": 2.0, "nvidia_gpu": 1.0}
+        assert out["checkpoint_mode"] == "aggregate" and out["timeline"] == {"available": False, "reason": TIMELINE_NEEDS_EVENTS}
+        assert "error" not in out and out["validity"] == v
+
+    def test_measure_cli_keeps_the_aggregate_functions_and_warns_that_the_plot_needs_events(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from codegreen.cli import cli, run_measure
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import measurement_validity, _measurement_cfg
+        probe = {**_probe_block(), "sums": [_probe_sum("f:zz", 1, 3_000_000, 3_000_000, 50, {"intel_rapl": (2_000_000, 2_000_000), "nvidia_gpu": (1_000_000, 1_000_000)})]}
+        v = measurement_validity(probe["window"], _vsampler(), {}, _measurement_cfg(), 1)
+        fake = {"success": True, "output": "", "error": None, "returncode": 0, "sampler": _vsampler(), "validity": v, "checkpoints": [], "probe": probe}
+        monkeypatch.setattr(run_measure, "_should_run_actual_measurement", lambda: True)
+        monkeypatch.setattr(run_measure, "_run_energy_measurement", lambda *a, **k: fake)
+        script = tmp_path / "w.py"
+        script.write_text("def f():\n    return 1\n\n\nf()\n")
+        r = CliRunner().invoke(cli.app, ["measure", "python", str(script), "--json", "--export-plot", str(tmp_path / "p.pdf")])
+        doc = json.loads(r.stdout)
+        assert r.exit_code == 0 and "f" in doc["per_function_energy"] and doc["instrumentation_audit"]["fine_runtime_checkpoints"] == 2
+        assert doc["instrumentation_audit"]["fallback_to_coarse"] is False and doc["timeline"]["available"] is False
+        assert "probe_mode: events" in r.stderr and "WARNING" in r.stderr and not (tmp_path / "p.pdf").exists()
+
+    def test_replay_flags_calls_whose_marker_sits_on_a_gap_index_per_process_source(self):
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _checkpoint_events, _replay_checkpoint_events
+        cps = [_vcp("enter:w:E", 0, 0.0, 3), _vcp("exit:w:X", 30, 3.0, 4), _vcp("enter:v:E", 40, 3.0, 8), _vcp("exit:v:X", 50, 4.0, 9)]
+        func = {}
+        _replay_checkpoint_events(_checkpoint_events(cps, {"E", "X"}, "p1"), func, {"p1": [3, 7]})
+        assert func["w"]["gap_spanned"] is True and "gap_spanned" not in func["v"]
+        func = {}
+        _replay_checkpoint_events(_checkpoint_events(cps, {"E", "X"}, "p2"), func, {"p1": [3, 7]})
+        assert "gap_spanned" not in func["w"]
+
+
+def _py(code: str, env: Optional[Dict[str, str]] = None, timeout: int = 120) -> "subprocess.CompletedProcess":
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout, cwd=_CG_REPO, env={**os.environ, "PYTHONPATH": str(_CG_REPO), **(env or {})})
+
+
+class TestRelease06Fixes:
+    @pytest.mark.needs_energy
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_no_codegreen_thread_but_the_sampler_shares_a_cpu_with_the_workload_or_the_sampler(self):
+        p = _py("import json, os\nfrom codegreen.cli import launcher\nfrom codegreen.instrumentation.language_runtimes.python.codegreen_runtime import _get_nemb_client\n"
+                "cpu = sorted(os.sched_getaffinity(0))[0]\nlauncher.export_cores(str(cpu))\nlib = _get_nemb_client().lib\nlauncher.confine_parent(str(cpu))\n"
+                "s, scpu = lib.nemb_sampler_tid(), int(os.environ['CODEGREEN_SAMPLER_CPU'])\n"
+                "tids = [t for t in map(int, os.listdir('/proc/self/task')) if t != s]\n"
+                "print(json.dumps({'bad': [t for t in tids if os.sched_getaffinity(t) & {cpu, scpu}], 'n': len(tids), 'sampler': sorted(os.sched_getaffinity(s)), 'scpu': scpu, 'env': 'CODEGREEN_WORKLOAD_CPUS' in os.environ}))\n")
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        assert out["bad"] == [] and out["n"] >= 1 and out["sampler"] == [out["scpu"]] and out["env"] is False, p.stderr
+
+    @pytest.mark.skipif(not _PIN_OK, reason="needs taskset and 3 CPUs")
+    def test_a_shell_command_is_pinned_whole_and_its_later_commands_do_not_escape(self):
+        from codegreen.cli.launcher import launch
+        cpu = sorted(os.sched_getaffinity(0))[0]
+        spy = f"{sys.executable} -c 'import os,time;print(sorted(os.sched_getaffinity(0)));time.sleep(0.4)'"
+        res = launch(f"{spy} && {spy}", shell=True, cores=str(cpu), poll_s=0.1)
+        assert res.stdout.decode().split("\n")[:2] == [f"[{cpu}]"] * 2 and res.warnings == {}
+
+    @pytest.mark.needs_energy
+    def test_a_partial_config_file_inherits_the_bundled_keys_natively(self, tmp_path):
+        part = tmp_path / "p.json"
+        part.write_text(json.dumps({"measurement": {"report": {"max_checkpoints": 100000}}}))
+        p = _py("import ctypes, json\nfrom codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt\nlib = rt._get_nemb_client().lib\n"
+                "for i in range(3):\n    lib.nemb_mark_checkpoint(b'enter:f:1'); lib.nemb_mark_checkpoint(b'exit:f:1')\n"
+                "buf = ctypes.create_string_buffer(1 << 20)\nlib.nemb_get_checkpoints_json.argtypes = [ctypes.c_char_p, ctypes.c_int]\nlib.nemb_get_checkpoints_json(buf, 1 << 20)\n"
+                "d = json.loads(buf.value.decode())\nprint(rt.load_config()['measurement']['nemb']['probe_mode'], bool(d.get('probe')), len(d.get('measurements', [])))\n",
+                {"CODEGREEN_CONFIG": str(part)})
+        assert p.stdout.split()[-3:] == ["aggregate", "True", "0"], p.stderr
+
+    @pytest.mark.parametrize("calibrated_p,run_p,headline,ok", [
+        (["intel_rapl"], [("intel_rapl", ["package-0"]), ("nvidia_gpu", ["gpu0"])], ["package-0"], True),
+        (["intel_rapl"], [("intel_rapl", ["package-0"]), ("nvidia_gpu", ["gpu0"])], ["package-0", "gpu0"], False),
+        (["intel_rapl", "nvidia_gpu"], [("intel_rapl", ["package-0"])], ["package-0"], True)])
+    def test_providers_match_on_the_headline_domains_only(self, tmp_path, monkeypatch, calibrated_p, run_p, headline, ok):
+        from codegreen.cli.calibrate import load_idle
+        TestCalibration()._write(tmp_path, monkeypatch, entry={"providers": calibrated_p})
+        sampler = {"interval_ms": 1000, "providers": [{"name": n, "domains": d} for n, d in run_p]}
+        reason = load_idle(sampler=sampler, headline=headline)[1]
+        assert (reason is None) is ok and (ok or reason.startswith("provider_mismatch"))
+
+    def test_uncalibrated_names_headline_domains_and_ignores_a_gpu_left_out(self, tmp_path, monkeypatch):
+        from codegreen.cli.calibrate import idle_split, load_idle
+        TestCalibration()._write(tmp_path, monkeypatch)
+        idle, _ = load_idle(sampler=TestCalibration.SAMPLER)
+        e = {"package-0": 2400.0, "gpu0": 90.0}
+        assert "IDLE_UNCALIBRATED" not in idle_split(idle, None, e, 60.0, headline=["package-0"])[1]
+        msg = idle_split(idle, None, e, 60.0, headline=["package-0", "gpu0"])[1]["IDLE_UNCALIBRATED"]
+        assert "['gpu0']" in msg and "--sensors" in msg and "package-0" in msg
+
+    def test_calibrate_idle_takes_sensors_and_the_duration_hint_counts_the_boundary_intervals(self, monkeypatch):
+        import codegreen.cli.calibrate as cal
+        from codegreen.cli import cli
+        from typer.testing import CliRunner
+        seen = {}
+        monkeypatch.setattr(cal, "calibrate", lambda *a, **k: seen.update(p=os.environ.get("CODEGREEN_PROVIDERS")) or {"schema_version": "2", "configurations": {}, "quiet_check": {"quiet": True, "max_busy_cpus": 0.5, "observed": 0.0}})
+        monkeypatch.delenv("CODEGREEN_PROVIDERS", raising=False)
+        r = CliRunner().invoke(cli.app, ["calibrate", "idle", "--sensors", "rapl", "--json"])
+        assert r.exit_code == 0 and seen["p"], r.output
+        monkeypatch.setattr(cal, "Session", TestCalibration()._fake_session(lambda: TestCalibration._series(30)))
+        with pytest.raises(RuntimeError, match=r"use --duration >= 52 .*one sampler interval at each boundary"):
+            cal.measure_idle(0.01, 1000)
+
+    def test_the_java_poller_configuration_is_keyed_by_the_pollers_interval(self):
+        import codegreen.cli.calibrate as cal
+        cfg = cal.load_config()["calibration"]["configurations"]
+        assert cfg["project_java"]["child_sampler"] == "java_poller" and cal.poller_interval_ms() == cal.load_config()["measurement"]["java_poller"]["interval_ms"]
+        assert cal.configuration_key(cal.poller_interval_ms(), "parent+java_poller") == "10ms/parent+java_poller"
+
+    @pytest.mark.skipif(not (__import__("shutil").which("javac") and __import__("shutil").which("java")), reason="needs a JDK")
+    def test_a_jvm_hosts_the_poller_for_the_length_of_the_block(self):
+        import psutil
+        from codegreen.cli.calibrate import java_poller
+        def mine():
+            return [p for p in psutil.Process().children(recursive=True) if p.name() == "java"]
+        with java_poller():
+            assert len(mine()) == 1
+        assert mine() == []
+
+    def test_the_python_cap_count_skips_calibration_and_restarts_its_clock(self, tmp_path, monkeypatch):
+        import types
+        from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
+        cap = rt.load_config()["measurement"]["project"]["cap"]
+        monkeypatch.setenv(cap["progress_file_env"], str(tmp_path / "p.json"))
+        monkeypatch.setattr(rt, "_progress", {"init": False, "path": None, "n": 0, "t0": 0.0, "last": 0.0, "every": 0.0, "cap": 0})
+        monkeypatch.setattr(rt, "_calibrated", False)
+        monkeypatch.setattr(rt, "_nemb_client", types.SimpleNamespace(lib=None, mark_checkpoint=lambda name: None))
+        monkeypatch.setattr(rt, "_ensure_atexit", lambda: None)
+        rt.checkpoint("1", "work", "enter")
+        assert rt._calibrated and rt._progress["n"] == 1 and rt._progress["t0"] > 0
+        rt.checkpoint("1", "work", "exit")
+        assert rt._progress["n"] == 2
+        rt._progress.update(last=0.0)
+        rt._progress_tick()
+        files = list(tmp_path.iterdir())
+        assert [f.name for f in files] == [f"p.json.{os.getpid()}"] and json.loads(files[0].read_text())["checkpoints"] == 3
+
+    @pytest.mark.needs_energy
+    def test_every_native_probe_block_carries_the_calibration_cpu(self):
+        p = _py("import ctypes, json\nfrom codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt\nlib = rt._get_nemb_client().lib\n"
+                "rt.calibrate_probes()\nbuf = ctypes.create_string_buffer(1 << 22)\nlib.nemb_get_checkpoints_json.argtypes = [ctypes.c_char_p, ctypes.c_int]\n"
+                "lib.nemb_get_checkpoints_json(buf, 1 << 22)\nprint('CAL=%d' % json.loads(buf.value.decode())['probe']['calibration_cpu_ns'])\n",
+                {"CODEGREEN_CONFIG": ""})
+        assert int(re.search(r'CAL=(\d+)', p.stdout).group(1)) > 0, p.stderr
+
+    @pytest.mark.skipif(not (__import__("shutil").which("javac") and __import__("shutil").which("java")), reason="needs a JDK")
+    def test_java_publishes_the_calibration_cpu_and_flags_frames_open_at_exit_without_losing_the_block(self, tmp_path: Path) -> None:
+        rt = _CG_REPO / "codegreen/instrumentation/language_runtimes/java/codegreen/runtime"
+        (tmp_path / "X.java").write_text(
+            "import codegreen.runtime.CodeGreenStandaloneRuntime;\npublic class X {\n  static volatile int sink;\n"
+            "  public static void main(String[] a) throws Exception {\n"
+            "    Thread t = new Thread(new Runnable() { public void run() { for (int i = 0; i < 2000000; i++) { CodeGreenStandaloneRuntime.checkpoint(\"1\", \"X.w\" + (i % 50), \"enter\"); sink++;"
+            " CodeGreenStandaloneRuntime.checkpoint(\"2\", \"X.w\" + (i % 50), \"exit\"); } } });\n    t.start();\n"
+            "    CodeGreenStandaloneRuntime.checkpoint(\"3\", \"X.open\", \"enter\");\n    Thread.sleep(300);\n    System.exit(0);\n  }\n}\n")
+        subprocess.run(["javac", "-d", str(tmp_path), str(rt / "CodeGreenStandaloneRuntime.java"), str(tmp_path / "X.java")], check=True)
+        from test_instrumentation import _java_rapl_env
+        dom = tmp_path / "rapl" / "intel-rapl:0"
+        dom.mkdir(parents=True)
+        for name, text in (("name", "package-0"), ("energy_uj", "0"), ("max_energy_range_uj", "1000000")):
+            (dom / name).write_text(text + "\n")
+        r = subprocess.run(["java", f"-Dcodegreen.rapl.root={tmp_path / 'rapl'}", "-cp", str(tmp_path), "X"], capture_output=True, text=True,
+                           env={**os.environ, **_java_rapl_env(), "CG_CP_CHECKPOINT_FILE": str(tmp_path / "sum")})
+        lines = (tmp_path / "sum").read_text().splitlines()
+        meta = json.loads(next(ln for ln in lines if ln.startswith("CG_CP_META|")).split("|", 1)[1])
+        recs = {json.loads(ln.split("|", 1)[1])["name"]: json.loads(ln.split("|", 1)[1]) for ln in lines if ln.startswith("CG_CP_SUM|")}
+        assert r.returncode == 0 and isinstance(meta["calibration_cpu_ns"], int) and meta["calibration_cpu_ns"] > 0, r.stderr
+        assert recs["X.open"]["open_at_exit"] is True and sum(k.startswith("X.w") for k in recs) >= 1 and all(isinstance(v["open_at_exit"], bool) for v in recs.values())
+
+    def test_a_second_ctrl_c_during_the_grace_loop_still_kills_the_group(self):
+        import signal as sg
+        from codegreen.cli.launcher import stop_group
+        proc = subprocess.Popen(["bash", "-c", "trap '' TERM; sleep 60 & wait"], start_new_session=True)
+        sg.signal(sg.SIGALRM, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+        sg.setitimer(sg.ITIMER_REAL, 0.3)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                stop_group(proc, 30.0)
+            assert proc.wait(5) is not None
+        finally:
+            sg.setitimer(sg.ITIMER_REAL, 0)
+            sg.signal(sg.SIGALRM, sg.SIG_DFL)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, sg.SIGKILL)
+
+    @pytest.mark.needs_energy
+    def test_a_parent_session_never_lists_its_own_child_as_a_competing_one(self):
+        p = _py("import json, os, sys, warnings\nfrom codegreen.instrumentation.language_runtimes.python.codegreen_runtime import Session\nfrom codegreen.cli.launcher import launch\n"
+                "child = 'import json, os, time\\nfrom codegreen.instrumentation.language_runtimes.python.codegreen_runtime import Session\\n"
+                "s = Session(\"c\", save_to_file=False).start()\\nt = time.time()\\nwhile time.time() - t < 0.6: pass\\n"
+                "print(\"CH\" + json.dumps([os.getpid(), [c[\"pid\"] for c in s.stop()[\"sampler\"][\"concurrent_sessions\"]]]))'\n"
+                "s = Session('parent', save_to_file=False).start()\nres = launch([sys.executable, '-c', child], env=dict(os.environ))\n"
+                "warnings.simplefilter('ignore')\nr = s.stop()\n"
+                "print('PA' + json.dumps([os.getpid(), [c['pid'] for c in r['sampler']['concurrent_sessions']], res.stdout.decode()]))\n")
+        parent_pid, parent_sees, out = json.loads(re.search(r"^PA(.*)$", p.stdout, re.M).group(1))
+        child_pid, child_sees = json.loads(re.search(r"^CH(.*)$", out, re.M).group(1))
+        assert child_pid not in parent_sees and parent_pid not in child_sees, p.stderr

@@ -98,6 +98,8 @@
             "loop_start": "_codegreen_rt.checkpoint('{checkpoint_id}', '{name}', 'loop_start')",
             "loop_exit": "_codegreen_rt.checkpoint('{checkpoint_id}', '{name}', 'loop_exit')"
         },
+        "identifier_pattern": "(?!\\d)\\w+",
+        "string_escape": {"\\": "\\\\", "'": "\\'", "\n": "\\n"},
         "statement_terminator": "",
         "comment_prefix": "#",
         "runtime_guard_files": [
@@ -152,8 +154,6 @@
     "processing_limits": {
         "max_captures_per_query": 10000,
         "max_lines_for_processing": 50000,
-        "max_function_name_length": 100,
-        "max_identifier_length": 50,
         "max_safety_counter": 10,
         "max_search_window": 50,
         "max_body_text_check": 200,
@@ -235,11 +235,21 @@
         "comment_prefix": "#",
         "indentation_sensitive": true,
         "literal_types": ["string"],
-        "unsupported_function_tokens": {"async": "coroutines and generators suspend between enter and exit, so their frames would interleave with other functions"},
-        "unsupported_body_nodes": {"yield": "coroutines and generators suspend between enter and exit, so their frames would interleave with other functions"},
+        "unsupported_function_tokens": {"async": "energy via sampled basis; probe counts unsupported for generators/coroutines"},
+        "unsupported_body_nodes": {"yield": "energy via sampled basis; probe counts unsupported for generators/coroutines"},
         "unsupported_scope_boundaries": ["function_definition", "lambda", "class_definition"]
     },
     "project_config": {
+        "build_outputs": [
+            {"dir": "__pycache__"},
+            {"dir": "build", "sibling": ["setup.py", "pyproject.toml"]},
+            {"dir": "dist", "sibling": ["setup.py", "pyproject.toml"]},
+            {"dir": "*.egg-info"}
+        ],
+        "build_isolation": {
+            "env": {},
+            "shared_caches": []
+        },
         "source_patterns": [
             "**/*.py"
         ],

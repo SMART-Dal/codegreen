@@ -36,7 +36,7 @@ s = codegreen.Session("pipeline").start()
 s.start_task("preprocess")
 preprocess()
 s.stop_task("preprocess")      # optional name check: a mismatch raises RuntimeError
-report = s.stop()              # the report dict; also written to codegreen_<pid>.json
+report = s.stop()              # the report dict; written to a file only with output_file=
 
 # 3. Decorator: each call is one task of the active Session
 @codegreen.task("inference")
@@ -52,8 +52,8 @@ Tasks nest: a task opened inside another gets `depth` and `parent`, and
 
 ### Reading results
 
-`stop()` returns the report and writes it to `codegreen_<pid>.json` (or
-`output_file=`; a `.csv` path writes one row per task). The report has the
+`stop()` returns the report and writes a file only when `output_file=` is given
+(or `session.output_dir` is set in the config; a `.csv` path writes one row per task). The report has the
 top-level keys `meta`, `tasks`, `totals`, `sampler` and `validity`.
 `s.tasks` gives the same tasks as `TaskResult` objects:
 

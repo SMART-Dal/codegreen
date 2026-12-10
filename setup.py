@@ -94,15 +94,6 @@ class BuildWithCMake(build_py):
         dest_lib.mkdir(parents=True, exist_ok=True)
         self.copy_file(str(native_lib), str(dest_lib / native_lib.name))
 
-        bin_file = source_dir / "build" / "cmake" / "bin" / "codegreen"
-        if not bin_file.exists():
-            bin_file = source_dir / "bin" / "codegreen"
-        if bin_file.exists():
-            dest_bin = build_src / "bin"
-            dest_bin.mkdir(parents=True, exist_ok=True)
-            self.copy_file(str(bin_file), str(dest_bin / "codegreen"))
-            os.chmod(str(dest_bin / "codegreen"), 0o755)
-
         rt_base = source_dir / "codegreen" / "instrumentation" / "language_runtimes"
         for lang in ("c",):
             header = rt_base / lang / "codegreen_runtime.h"
@@ -124,7 +115,7 @@ class BinaryDistribution(Distribution):
 
 PACKAGES = [
     "codegreen", "codegreen.cli", "codegreen.analyzer", "codegreen.instrumentation", "codegreen.utils",
-    "codegreen.analysis", "codegreen.analysis.cfg",
+    "codegreen.analysis", "codegreen.analysis.cfg", "codegreen.schemas", "codegreen.validation",
     "benchmark", "benchmark.validation", "benchmark.suites",
 ]
 
@@ -133,6 +124,8 @@ setup(
     packages=PACKAGES,
     cmdclass={"build_py": BuildWithCMake},
     package_data={
+        "codegreen.schemas": ["*.json"],
+        "codegreen.validation": ["programs/*/*"],
         "codegreen.instrumentation": [
             "configs/*.json",
             "language_runtimes/python/*.py",
@@ -147,8 +140,6 @@ setup(
             "lib/*.dll",
             "lib/runtime/**/*.h",
             "lib/runtime/**/*.hpp",
-            "bin/codegreen",
-            "bin/codegreen.exe",
             "config.json",
             "hw_events/*.json",
         ],

@@ -109,8 +109,7 @@ The CodeGreen project is organized as a hybrid Python-C++ system where high-perf
 │   ├── src/                              # Copied instrumentation files
 │   └── runtime/                          # Runtime modules
 ├── lib/                                  # Generated at build time (gitignored)
-│   ├── libcodegreen-nemb.so              # Compiled NEMB library
-│   └── libcodegreen-core.a               # Core static library
+│   └── libcodegreen-nemb.so              # Compiled NEMB library
 ├── src/
 │   ├── __init__.py                       # Package initialization with path setup
 │   ├── cli/
@@ -246,7 +245,7 @@ The data flow demonstrates the complete measurement cycle from CLI invocation th
 
 1. **User Executes CLI Command:**
    ```bash
-   codegreen measure python script.py --precision high
+   codegreen measure python script.py
    ```
 
 2. **Analysis Phase (Python):**

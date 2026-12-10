@@ -1,4 +1,5 @@
 # NEMB (Native Energy Measurement Backend) - Cross-platform energy measurement library
+cmake_minimum_required(VERSION 3.16)
 
 set(NEMB_CORE_SOURCES
     src/nemb/core/energy_provider.cpp
@@ -16,7 +17,9 @@ set(NEMB_HAL_SOURCES
 
 set(NEMB_UTILS_SOURCES
     src/nemb/utils/precision_timer.cpp
+    src/nemb/utils/probe_aggregator.cpp
     src/nemb/utils/non_blocking_file_reader.cpp
+    src/nemb/utils/session_registry.cpp
 )
 
 # Platform-conditional drivers: each platform only compiles its own providers
@@ -73,6 +76,26 @@ if(JNI_FOUND)
     target_compile_definitions(codegreen-nemb PRIVATE HAVE_JNI)
 endif()
 
+# nemb_version() returns "<pyproject.toml version>+<build id>"; the runtime refuses a library whose version differs and, in a
+# source tree, one whose build id differs from the sources next to it (codegreen_runtime.nemb_source_build_id: the same
+# digest). The build id is the first 12 hex digits of the SHA-256 of "<relative path>:<file SHA-256>\n" over the sorted
+# include/ and src/ files; changing any of them re-runs the configure step.
+if(NOT CODEGREEN_FULL_VERSION)
+    message(FATAL_ERROR "CODEGREEN_FULL_VERSION is unset: configure from the repository root (cmake -S . -B build)")
+endif()
+file(GLOB_RECURSE _NEMB_HASHED CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
+     include/*.hpp include/*.h src/*.cpp src/*.mm src/*.c)
+list(SORT _NEMB_HASHED)
+set(_NEMB_MANIFEST "")
+foreach(_f IN LISTS _NEMB_HASHED)
+    file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/${_f} _digest)
+    string(APPEND _NEMB_MANIFEST "${_f}:${_digest}\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${_f})
+endforeach()
+string(SHA256 _NEMB_BUILD_ID "${_NEMB_MANIFEST}")
+string(SUBSTRING "${_NEMB_BUILD_ID}" 0 12 NEMB_BUILD_ID)
+set_source_files_properties(src/nemb/codegreen_energy.cpp PROPERTIES
+    COMPILE_DEFINITIONS "CODEGREEN_VERSION=\"${CODEGREEN_FULL_VERSION}\";NEMB_BUILD_ID=\"${NEMB_BUILD_ID}\"")
 target_compile_definitions(codegreen-nemb PRIVATE NEMB_EXPORTS)
 
 # NVML is loaded at runtime via dlopen/LoadLibrary (no compile-time dependency).
@@ -102,7 +125,21 @@ install(TARGETS codegreen-nemb
     LIBRARY DESTINATION lib
 )
 
-install(DIRECTORY include/ DESTINATION include/core)
-
+# Native validation tests (fake providers, no hardware): `ctest` builds the target through a fixture, then runs it.
 add_executable(nemb-validation-test EXCLUDE_FROM_ALL tests/nemb_validation_test.cpp)
 target_link_libraries(nemb-validation-test codegreen-nemb)
+target_compile_definitions(nemb-validation-test PRIVATE CODEGREEN_VERSION="${CODEGREEN_FULL_VERSION}" NEMB_BUILD_ID="${NEMB_BUILD_ID}")
+add_test(NAME nemb-validation-build COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target nemb-validation-test)
+add_test(NAME nemb-validation COMMAND nemb-validation-test)
+set_tests_properties(nemb-validation-build PROPERTIES FIXTURES_SETUP nemb_validation_binary)
+set_tests_properties(nemb-validation PROPERTIES FIXTURES_REQUIRED nemb_validation_binary)
+
+# Probe aggregator test (controlled clock, constant-power series): compiles the aggregator sources itself.
+add_executable(probe-aggregator-test EXCLUDE_FROM_ALL tests/probe_aggregator_test.cpp src/nemb/utils/probe_aggregator.cpp)
+target_include_directories(probe-aggregator-test PRIVATE include)
+find_package(Threads REQUIRED)
+target_link_libraries(probe-aggregator-test Threads::Threads)
+add_test(NAME probe-aggregator-build COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target probe-aggregator-test)
+add_test(NAME probe-aggregator COMMAND probe-aggregator-test)
+set_tests_properties(probe-aggregator-build PROPERTIES FIXTURES_SETUP probe_aggregator_binary)
+set_tests_properties(probe-aggregator PROPERTIES FIXTURES_REQUIRED probe_aggregator_binary)

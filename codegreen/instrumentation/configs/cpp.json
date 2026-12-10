@@ -20,6 +20,9 @@
             "class_specifier",
             "struct_specifier"
         ],
+        "namespace_types": ["namespace_definition"],
+        "scope_exempt_parents": ["friend_declaration"],
+        "scope_separator": "::",
         "loop_types": [
             "for_statement",
             "while_statement",
@@ -60,7 +63,7 @@
         }
     },
     "custom_queries": {
-        "definitions": "(function_definition declarator: (function_declarator declarator: (identifier) @function_name) body: (compound_statement)) @function_def",
+        "definitions": "(function_definition body: (_)) @function_def",
         "loops": "(for_statement) @loop.for (while_statement) @loop.while (do_statement) @loop.do",
         "returns": "(return_statement) @return"
     },
@@ -93,11 +96,14 @@
         "entry_points": ["main"],
         "import_statement": "#include <codegreen/runtime.hpp>",
         "exit_strategy": "scope_guard",
+        "record_name_field": "qualified_name",
         "templates": {
-            "function_enter": "CodeGreen::Frame cg_frame(\"{checkpoint_id}\", \"{name}\");",
+            "function_enter": "CodeGreen::Frame cg_frame(\"{checkpoint_id}\", \"{qualified_name}\");",
             "loop_start": "CodeGreen::checkpoint(\"{checkpoint_id}\", \"{name}\", \"loop_start\");",
             "loop_exit": "CodeGreen::checkpoint(\"{checkpoint_id}\", \"{name}\", \"loop_exit\");"
         },
+        "identifier_pattern": "[a-zA-Z_~][a-zA-Z0-9_:~]*",
+        "string_escape": {"\\": "\\\\", "\"": "\\\"", "\n": "\\n"},
         "statement_terminator": ";",
         "comment_prefix": "//",
         "runtime_guard_files": [
@@ -145,8 +151,6 @@
     "processing_limits": {
         "max_captures_per_query": 10000,
         "max_lines_for_processing": 50000,
-        "max_function_name_length": 100,
-        "max_identifier_length": 50,
         "max_safety_counter": 10,
         "max_search_window": 50,
         "max_body_text_check": 200,
@@ -161,6 +165,44 @@
         "max_inheritance_depth": 5
     },
     "node_types": {
+        "declarator": {
+            "wrappers": ["function_declarator", "pointer_declarator", "reference_declarator", "array_declarator", "parenthesized_declarator", "attributed_declarator", "init_declarator"],
+            "names": ["identifier", "field_identifier"],
+            "qualified": {"qualified_identifier": ["scope", "name"]},
+            "scope_names": {"template_type": "name"},
+            "unsupported_names": {
+                "destructor_name": "destructor: its name is not a plain identifier a record can carry",
+                "operator_name": "operator overload: its name is not a plain identifier a record can carry",
+                "operator_cast": "conversion operator: its name is not a plain identifier a record can carry",
+                "template_function": "explicit template specialization: its name carries template arguments"
+            }
+        },
+        "parameter_signature": {
+            "literal_types": {"variadic_parameter": "...", "...": "..."},
+            "declarator_field": "declarator",
+            "parameter_types": ["parameter_declaration", "optional_parameter_declaration", "variadic_parameter_declaration"],
+            "strip_types": ["identifier", "field_identifier"],
+            "tight_punctuation": "*&[](),"
+        },
+        "call_graph": {
+            "call_nodes": {"call_expression": "function", "new_expression": "type"},
+            "callee_nodes": {
+                "identifier": {},
+                "type_identifier": {},
+                "field_expression": {"receiver": "argument", "name": "field"},
+                "qualified_identifier": {"scope": "scope", "name": "name"},
+                "template_function": {"inner": "name"},
+                "template_type": {"inner": "name"}
+            },
+            "template_open": "<",
+            "inferred_types": ["auto"],
+            "type_keywords": ["const", "volatile", "struct", "class", "union", "enum", "typename"],
+            "this_types": ["this"],
+            "binding_nodes": ["parameter_declaration", "optional_parameter_declaration", "declaration"],
+            "field_nodes": ["field_declaration"],
+            "base_clause_types": ["base_class_clause"],
+            "type_name_types": ["type_identifier", "qualified_identifier", "template_type"]
+        },
         "function_types": [
             "function_definition"
         ],
@@ -227,9 +269,21 @@
         "indentation_sensitive": false,
         "unsupported_function_tokens": {"constexpr": "a frame object cannot be declared in a constant-evaluated function", "consteval": "a frame object cannot be declared in a constant-evaluated function"},
         "unsupported_body_nodes": {"co_await_expression": "coroutines and generators suspend between enter and exit, so their frames would interleave with other functions", "co_yield_expression": "coroutines and generators suspend between enter and exit, so their frames would interleave with other functions", "co_return_statement": "coroutines and generators suspend between enter and exit, so their frames would interleave with other functions"},
-        "unsupported_scope_boundaries": ["lambda_expression"]
+        "unsupported_scope_boundaries": ["lambda_expression"],
+        "unsupported_bodies": {"try_statement": "function-try-block: its body is not a plain block a frame can wrap"},
+        "uninstrumented_function_types": {"lambda_expression": "lambda: not a function of its own, its energy stays in the enclosing function"},
+        "uninstrumented_name_fields": ["name", "declarator"]
     },
     "project_config": {
+        "build_outputs": [
+            {"dir": "build", "sibling": ["CMakeLists.txt", "Makefile", "meson.build"]},
+            {"dir": "CMakeFiles"},
+            {"dir": "cmake-build-*"}
+        ],
+        "build_isolation": {
+            "env": {},
+            "shared_caches": ["~/.ccache", "~/.cache/ccache"]
+        },
         "source_patterns": [
             "**/src/**/*.cpp",
             "**/src/**/*.cc",

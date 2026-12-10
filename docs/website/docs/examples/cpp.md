@@ -108,9 +108,8 @@ inclusive / exclusive and quality columns.
 
 ## Notes
 
-- Only free functions get checkpoints. Member functions, whether defined in
-  the class body or out of line as `Acc::add`, are not instrumented in 0.5.0;
-  their energy is charged to the calling function. `codegreen analyze cpp
+- Free functions and member functions, whether defined in the class body or
+  out of line as `Acc::add`, get checkpoints. `codegreen analyze cpp
   file.cpp --verbose` lists the instrumentation points before you measure.
 - A compile failure prints the compiler's diagnostics, is reported as the
   validity reason `COMPILE_FAILED` and exits with code 3.

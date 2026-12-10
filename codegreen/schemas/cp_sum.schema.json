@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cp_sum.schema.json",
+  "title": "One CG_CP_SUM line (after the CG_CP_SUM| prefix): per (pid, OS thread, frame) probe aggregate. Exclusive values sum the frame's own segments (the stretches of one thread between consecutive probe events); inclusive values accrue at the outermost activation of the name in the thread. cpu_ns and the W_E/W_T sums are null when thread CPU time (or, for W, process CPU time) is unavailable. W_E = sum dc*dE/dC and W_T = sum dc*dt/dC over call windows (dc thread CPU, dC process CPU, r = dc/dC <= 1); a window in which the process CPU clock did not advance has no ratio, adds nothing and counts in cpu_unresolved_calls. incl_uj_raw and excl_uj_raw are the raw counter deltas (uJ, last polled value) and gap_spanned_calls the calls whose window spans a sampler gap; the first two are the energy delta of the same windows (NEMB's aggregation, which reads no raw counter, extrapolates it) and gap_spanned_calls is absent from native records (their spans are in the sampler block); all three are optional. provider_uj (optional) splits the energy sums per provider (provider name -> raw uJ deltas incl/excl and W_E in J), summing to the totals, so a consumer can leave a provider out of the record (attribution.exclude_probe_providers); the Java poller reads one powercap provider.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "2"
+    },
+    "pid": {
+      "type": "integer"
+    },
+    "os_tid": {
+      "type": "integer"
+    },
+    "thread_name": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "file": {
+      "type": "string"
+    },
+    "line": {
+      "type": ["integer", "null"]
+    },
+    "calls": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "child_calls": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "incl_wall_ns": {
+      "type": "integer"
+    },
+    "excl_wall_ns": {
+      "type": "integer"
+    },
+    "incl_cpu_ns": {
+      "type": ["integer", "null"]
+    },
+    "excl_cpu_ns": {
+      "type": ["integer", "null"]
+    },
+    "excl_we_j": {
+      "type": ["number", "null"]
+    },
+    "excl_wt_ns": {
+      "type": ["number", "null"]
+    },
+    "incl_we_j": {
+      "type": ["number", "null"]
+    },
+    "incl_wt_ns": {
+      "type": ["number", "null"]
+    },
+    "root_thread": {
+      "type": "boolean"
+    },
+    "open_at_exit": {
+      "type": "boolean",
+      "description": "True when the frame had an activation still open at process exit (the Java poller flags it; the record still carries the completed activations)."
+    },
+    "incl_uj_raw": {
+      "type": ["integer", "null"]
+    },
+    "excl_uj_raw": {
+      "type": ["integer", "null"]
+    },
+    "gap_spanned_calls": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cpu_unresolved_calls": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "provider_uj": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "incl": {"type": "integer"},
+          "excl": {"type": "integer"},
+          "incl_we_j": {"type": ["number", "null"]},
+          "excl_we_j": {"type": ["number", "null"]}
+        },
+        "required": ["incl", "excl", "incl_we_j", "excl_we_j"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["schema_version", "pid", "os_tid", "thread_name", "name", "file", "line", "calls", "child_calls", "incl_wall_ns", "excl_wall_ns", "incl_cpu_ns", "excl_cpu_ns", "excl_we_j", "excl_wt_ns", "incl_we_j", "incl_wt_ns", "root_thread"],
+  "additionalProperties": false
+}

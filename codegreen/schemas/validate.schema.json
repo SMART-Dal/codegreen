@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "validate.schema.json",
+  "title": "`codegreen validate` report: one criterion per program, basis and check, each PASS, FAIL, UNINFORMATIVE or UNAVAILABLE with its reason",
+  "type": "object",
+  "properties": {
+    "meta": {
+      "type": "object",
+      "properties": {"schema_version": {"const": "2"}, "run_id": {"type": "string"}, "started_at": {"type": "string"}, "ended_at": {"type": "string"}, "duration_total_s": {"type": "number"}, "hostname": {"type": "string"}, "measurement_quality": {"type": "string"}, "domain_support": {"type": "string"}, "timeseries": {"type": "object"}},
+      "required": ["schema_version"]
+    },
+    "success": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": "string"
+    },
+    "failure": {
+      "type": "object",
+      "properties": {"code": {"enum": ["CRITERIA_FAILED", "NO_CRITERION_PASSED"]}},
+      "required": ["code"],
+      "additionalProperties": false
+    },
+    "summary": {
+      "type": "object",
+      "properties": {"PASS": {"type": "integer", "minimum": 0}, "FAIL": {"type": "integer", "minimum": 0}, "UNINFORMATIVE": {"type": "integer", "minimum": 0}, "UNAVAILABLE": {"type": "integer", "minimum": 0}},
+      "required": ["PASS", "FAIL", "UNINFORMATIVE", "UNAVAILABLE"],
+      "additionalProperties": false
+    },
+    "tolerances": {
+      "type": "object"
+    },
+    "programs": {
+      "type": "object",
+      "additionalProperties": {"type": "object", "properties": {"language": {"type": "string"}, "kind": {"type": "string"}, "status": {"enum": ["PASS", "FAIL", "PARTIAL", "UNINFORMATIVE", "UNAVAILABLE"]}, "artifacts": {"type": "object", "additionalProperties": {"type": "string"}}}, "required": ["language", "kind", "status", "artifacts"], "additionalProperties": false}
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"program": {"type": "string"}, "criterion": {"type": "string"}, "basis": {"type": ["string", "null"]}, "status": {"enum": ["PASS", "FAIL", "UNINFORMATIVE", "UNAVAILABLE"]}, "reason": {"type": "string"}, "function": {"type": "string"}, "field": {"type": "string"}, "truth": {"type": "number"}, "cpu_truth": {"type": "number"}, "measured": {"type": "number"}, "abs_err": {"type": "number", "minimum": 0}, "tolerance": {"type": "number"}, "noise": {"type": "number", "minimum": 0}, "sd": {"type": "number", "minimum": 0}, "measured_basis": {"type": "string"}, "predicted_clock": {"type": "string"}},
+        "required": ["program", "criterion", "basis", "status", "reason"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["meta", "success", "summary", "programs", "criteria"],
+  "additionalProperties": false
+}

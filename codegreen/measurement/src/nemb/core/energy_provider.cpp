@@ -25,6 +25,34 @@ namespace {
     };
 }
 
+namespace {
+std::map<std::string, EnergyProvider::ProcessSource>& process_sources() {
+    static std::map<std::string, EnergyProvider::ProcessSource> sources;
+    return sources;
+}
+}  // namespace
+
+void EnergyProvider::register_process_source(const std::string& name, ProcessSource source) {
+    auto& registry = ProviderRegistry::instance();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    process_sources()[name] = std::move(source);
+}
+
+EnergyProvider::DeviceProcesses EnergyProvider::running_processes(std::map<std::string, std::string>& errors) {
+    std::map<std::string, ProcessSource> sources;
+    {
+        auto& registry = ProviderRegistry::instance();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        sources = process_sources();
+    }
+    DeviceProcesses all;
+    for (const auto& [name, source] : sources) {
+        try { for (auto& [device, pids] : source()) all[device].insert(pids.begin(), pids.end()); }
+        catch (const std::exception& e) { errors[name] = e.what(); }
+    }
+    return all;
+}
+
 void EnergyProvider::register_provider(const std::string& name, ProviderFactory factory) {
     auto& registry = ProviderRegistry::instance();
     std::lock_guard<std::mutex> lock(registry.mutex);
@@ -53,22 +81,6 @@ std::vector<std::string> EnergyProvider::get_registered_providers() {
     return names;
 }
 
-// Factory function implementation (legacy wrapper)
-std::unique_ptr<EnergyProvider> create_energy_provider(const std::string& provider_type) {
-    // Try strict match first
-    auto provider = EnergyProvider::create(provider_type);
-    if (provider) return provider;
-    
-    // Try aliases
-    if (provider_type == "nvidia_nvml") return EnergyProvider::create("nvidia_gpu");
-    if (provider_type == "amd_rocm_smi") return EnergyProvider::create("amd_gpu");
-    if (provider_type == "arm_energy") return EnergyProvider::create("arm_eas");
-    if (provider_type == "amd_cpu") return EnergyProvider::create("amd_rapl");
-    
-    std::cerr << "Unknown energy provider type: " << provider_type << std::endl;
-    return nullptr;
-}
-
 static std::vector<std::string> split(const std::string& s, char sep) {
     std::vector<std::string> out(1);
     for (char c : s) if (c == sep) out.emplace_back(); else out.back() += c;
@@ -91,7 +103,8 @@ struct LogCapture {
 };
 }  // namespace
 
-std::map<std::string, std::unique_ptr<EnergyProvider>> detect_available_providers(std::vector<ProviderOutcome>* outcomes) {
+std::map<std::string, std::unique_ptr<EnergyProvider>> detect_available_providers(std::vector<ProviderOutcome>* outcomes,
+                                                                                 const std::set<std::string>& disabled) {
     const char* env = std::getenv("CODEGREEN_PROVIDERS");
     const bool strict = env && *env;
     const auto registered = EnergyProvider::get_registered_providers();
@@ -103,10 +116,15 @@ std::map<std::string, std::unique_ptr<EnergyProvider>> detect_available_provider
                 if (name.empty()) throw std::runtime_error(std::string("CODEGREEN_PROVIDERS: empty provider name in '") + env + "'");
                 if (std::find(registered.begin(), registered.end(), name) == registered.end())
                     throw std::runtime_error("CODEGREEN_PROVIDERS: unknown provider '" + name + "'");
+                if (disabled.count(name))
+                    throw std::runtime_error("CODEGREEN_PROVIDERS: provider '" + name + "' is disabled by measurement.nemb.providers." + name + ".enabled");
             }
         }
     } else {
-        for (const auto& name : registered) items.push_back({name});
+        for (const auto& name : registered) {
+            if (disabled.count(name)) { if (outcomes) outcomes->push_back({name, "disabled", "", ""}); }
+            else items.push_back({name});
+        }
     }
     std::map<std::string, std::unique_ptr<EnergyProvider>> providers;
     std::map<std::string, std::string> readers;  // counter_group -> the provider reading it

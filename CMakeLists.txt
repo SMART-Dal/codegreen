@@ -2,11 +2,14 @@ cmake_minimum_required(VERSION 3.16)
 
 # Single source of truth: pyproject.toml [project].version
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml" _PYPROJECT_TOML)
-string(REGEX MATCH "version *= *\"([0-9]+\\.[0-9]+\\.[0-9]+)\"" _VERSION_MATCH "${_PYPROJECT_TOML}")
-if(NOT CMAKE_MATCH_1)
+# The same pattern as the runtime's (codegreen_runtime._runtime_version): a pre-release suffix is allowed. project() takes
+# the numeric part, nemb_version() the whole string.
+string(REGEX MATCH "(^|\n)version *= *\"(([0-9]+\\.[0-9]+\\.[0-9]+)[^\"]*)\"" _VERSION_MATCH "${_PYPROJECT_TOML}")
+if(NOT CMAKE_MATCH_2)
     message(FATAL_ERROR "Could not parse [project].version from pyproject.toml")
 endif()
-set(_CODEGREEN_VERSION "${CMAKE_MATCH_1}")
+set(CODEGREEN_FULL_VERSION "${CMAKE_MATCH_2}")
+set(_CODEGREEN_VERSION "${CMAKE_MATCH_3}")
 
 project(CodeGreen VERSION ${_CODEGREEN_VERSION} LANGUAGES CXX)
 
@@ -20,6 +23,8 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+
+enable_testing()
 
 find_package(PkgConfig)
 find_package(Threads REQUIRED)

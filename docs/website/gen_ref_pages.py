@@ -13,7 +13,6 @@ modules = [
     "codegreen.core.config",
     "codegreen.core.engine",
     "codegreen.utils",
-    "codegreen.utils.binary",
     "codegreen.utils.platform",
 ]
 

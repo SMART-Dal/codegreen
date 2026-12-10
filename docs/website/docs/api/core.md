@@ -6,11 +6,13 @@
 `codegreen/measurement/src/nemb/codegreen_energy.cpp`. The C runtime header
 `codegreen/instrumentation/language_runtimes/c/codegreen_runtime.h` declares
 `nemb_initialize`, `nemb_probe` and `nemb_mark_checkpoint`; the Python
-runtime binds the rest through ctypes. ABI version: 4.
+runtime binds the rest through ctypes. ABI version: 5.
 
 | Function | Description |
 |---|---|
-| `int nemb_abi_version(void)` | ABI version of the library (4) |
+| `int nemb_abi_version(void)` | ABI version of the library (5) |
+| `const char* nemb_version(void)` | `<package version>+<build id>`; the build id is the first 12 hex digits of a SHA-256 over the library's `include/` and `src/` files. The runtime and the CLI refuse a library whose ABI or package version differs, and, in a source tree, whose build id differs from the sources next to the package (`NEMB_VERSION_MISMATCH`) |
+| `int nemb_gpu_processes_json(char* buf, int size)` | `{"devices": {"<device>": [pid, ...]}, "errors": {"<source>": "<message>"}}`: processes holding a GPU, from NVML compute and graphics process lists. `devices` lists each device with its pids (`[]` when no process holds it); a process source that could not be read (for example `nvidia_gpu`) is a key of `errors` with its message and never an empty `devices` entry, so no process is distinguishable from an unreadable source |
 | `int nemb_initialize(void)` | Load the config, initialize the selected providers and start the sampler thread. Returns 1 when energy is available, 0 otherwise (the reason is printed to stderr as `NEMB init failed: ...`) |
 | `int nemb_probe(void)` | Initialize and self-test the providers as `nemb_initialize` would, then release them; no sampler, no markers, no exit report. Returns the number of usable providers |
 | `int nemb_provider_status_json(char* buf, int size)` | `{"providers": [{"name", "status", "counter_group", "detail"}], "error"}` for the current selection; `status` is `initialized`, `unavailable`, `counter_already_read` or `not_tried` |

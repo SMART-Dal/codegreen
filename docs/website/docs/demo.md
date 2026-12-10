@@ -1,6 +1,6 @@
 # Demo
 
-A short terminal tour of CodeGreen 0.5.0. Every output below is from a real
+A short terminal tour of CodeGreen 0.6.0. Every output below is from a real
 run on an AMD EPYC 9554P host with an NVIDIA RTX 5000 Ada GPU; long outputs
 are trimmed to their result lines.
 
@@ -8,7 +8,7 @@ are trimmed to their result lines.
 
 ```console
 $ codegreen --version
-CodeGreen version 0.5.0
+CodeGreen version 0.6.0
 $ codegreen doctor
 ...
 Sensor selection: all (every provider that initializes)

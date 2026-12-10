@@ -22,7 +22,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from codegreen.analysis.sampling import energy_by_method
+from codegreen.analysis.attribution import sampled_energy
+from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import load_config
 
 
 @dataclass
@@ -217,7 +218,9 @@ def analyze(tr: Trace, *, rel_change: float, confirm: int, gap_min_ns: int, laun
                        "top_kernel": max(ktime, key=ktime.get) if any(ktime.values()) else None})
         out["phases"] = ph
     if tr.samples and len(tr.energy) >= 2:
-        out["method_energy"] = energy_by_method([(t, f) for t, _, f in tr.samples], tr.energy)
+        cfg = load_config()["attribution"]
+        out["method_energy"] = sampled_energy(tr.energy, [(t, th, th, f) for t, th, f in tr.samples], runtime_thread_pattern=cfg["runtime_thread_pattern"],
+                                              ci_blocks=cfg["ci_blocks"], ci_level=cfg["ci_level"], max_outside_fraction=cfg["max_outside_fraction"])
     if kernels:
         busy = _union([(s, s + d) for _, _, s, d in kernels])
         gaps = [[a[1], b[0]] for a, b in zip(busy, busy[1:]) if b[0] - a[1] > gap_min_ns]

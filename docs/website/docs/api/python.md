@@ -33,20 +33,18 @@ A task can also be opened with `s.start_task(name)` / `s.stop_task(name)`,
 or by decorating a function with `@codegreen.task()` (named after the
 function's qualified name unless a name is given; calling it outside an
 active session raises `RuntimeError`). Tasks nest; each thread keeps its own
-task stack. When the session stops, the report is written to
-`codegreen_<pid>.json` in the working directory if at least one task ran;
-`stop()` also returns it as a dict, and `s.tasks` holds the `TaskResult`
-objects.
+task stack. When the session stops, `stop()` returns the report as a dict and
+writes it to a file only if `output_file=` (or `session.output_dir`) is set;
+`s.tasks` holds the `TaskResult` objects.
 
 ### Constructor parameters
 
 | Param | Default | Notes |
 |---|---|---|
 | `name` | `"default"` | Session name, written to `meta.session_name` |
-| `output_file` | `codegreen_<pid>.json` | Output path; a path ending in `.csv` selects CSV (one row per task, appended) |
+| `output_file` | none (`session.output_dir`) | Output path; a path ending in `.csv` selects CSV (one row per task, appended) |
 | `output_format` | `"auto"` | `"auto"` (from the extension, else JSON), `"json"`, `"csv"` or `"none"` (no file) |
 | `save_to_file` | `True` | `False` writes no file |
-| `warn_on_concurrent` | `True` | Warn when another CodeGreen process is active on the host (the counters are system-wide) |
 | `record_time_series` | `False` | Record the sampler's readings for every task |
 | `buffer_samples` | `None` | Override the native ring-buffer size (`measurement_buffer_size`, 100000 readings) |
 | `sample_interval_ms` | `None` | Override the sampler period for this process (`measurement_interval_ms`, 10 ms) |
@@ -62,7 +60,7 @@ report (one task, `default_sensors: ["rapl"]`, AMD EPYC 9554P), with `cwd`,
 {
   "meta": {
     "schema_version": "1",
-    "codegreen_version": "0.5.0",
+    "codegreen_version": "0.6.0",
     "run_id": "ae19c0a5b27c",
     "started_at": "2026-11-06T23:12:28.379344+00:00",
     "ended_at": "2026-11-06T23:12:28.744816+00:00",
@@ -80,7 +78,7 @@ report (one task, `default_sensors: ["rapl"]`, AMD EPYC 9554P), with `cwd`,
     "started_at_local": "2026-11-06T19:12:28.379356-04:00",
     "ended_at_local": "2026-11-06T19:12:28.744831-04:00",
     "host_timezone": "AST",
-    "nemb_abi_version": 4,
+    "nemb_abi_version": 5,
     "domain_topology": {
       "package-0": {"top_level": true, "kind": "cpu_package", "includes": ["core"]},
       "core": {"top_level": false, "kind": "nested", "includes": []}
@@ -150,7 +148,7 @@ same `meta` block.
 | `domain_support` | `full` (per-domain breakdown), `scalar_only` (total only) or `none` (no backend) |
 | `outlier_method` | `measurement.report.outlier_method` (`none` or `iqr_<k>`), used by `codegreen run` |
 | `iso_timestamp_format` | Format of `started_at` / `ended_at` |
-| `nemb_abi_version` | ABI of the loaded native library (4 in 0.5.0) |
+| `nemb_abi_version` | ABI of the loaded native library (5) |
 | `domain_topology` | Which domains are top-level and which lie inside another |
 | `timeseries` | Whether time series were recorded, and their sample schema and clock |
 
@@ -360,7 +358,7 @@ At exit (or on SIGTERM / SIGINT) the runtime writes one result block to a copy
 of stdout taken at import, so a workload that closes stdout does not lose
 it. The block carries `meta`, `measurements`, `sampler` and `validity` (and
 the session's report when a `Session` is active). Its markers and sampler are
-those of `libcodegreen-nemb` ABI 4, the same object `nemb_get_checkpoints_json`
+those of `libcodegreen-nemb` ABI 5, the same object `nemb_get_checkpoints_json`
 returns. Trimmed from a real `measure -g fine` run:
 
 ```

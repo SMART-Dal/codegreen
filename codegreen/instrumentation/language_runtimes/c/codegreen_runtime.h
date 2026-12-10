@@ -1,11 +1,14 @@
 #ifndef CODEGREEN_RUNTIME_H
 #define CODEGREEN_RUNTIME_H
 
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#include <stdint.h>
 
 /*
  * CodeGreen Runtime API for C
@@ -34,16 +37,32 @@ int nemb_probe();
  */
 void nemb_mark_checkpoint(const char* name);
 
+#if defined(_MSC_VER)
+#define CODEGREEN_NOINLINE __declspec(noinline)
+#else
+#define CODEGREEN_NOINLINE __attribute__((noinline, unused))
+#endif
+
 /**
- * Checkpoint macro - simple pass-through to NEMB backend.
- * Invocation counter (#inv_N) is added automatically by the backend.
+ * Format "type:name:id" and hand it to the NEMB backend. Kept out of line so the formatting buffer lives in this
+ * helper's frame, not in every instrumented function's (a recursive function pays nothing per level). The buffer is
+ * sized from its inputs, so no name is ever truncated; an allocation failure aborts loudly.
  */
-#define codegreen_checkpoint(id, name, type) \
-    do { \
-        char _cg_buffer[256]; \
-        snprintf(_cg_buffer, sizeof(_cg_buffer), "%s:%s:%s", type, name, id); \
-        nemb_mark_checkpoint(_cg_buffer); \
-    } while(0)
+static CODEGREEN_NOINLINE void codegreen__mark(const char *type, const char *name, const char *id) {
+    char local[256];
+    size_t size = strlen(type) + strlen(name) + strlen(id) + 3;
+    char *buffer = size <= sizeof(local) ? local : (char *)malloc(size);
+    if (!buffer) {
+        fputs("codegreen: out of memory formatting a checkpoint name\n", stderr);
+        abort();
+    }
+    snprintf(buffer, size, "%s:%s:%s", type, name, id);
+    nemb_mark_checkpoint(buffer);
+    if (buffer != local) free(buffer);
+}
+
+/** Checkpoint macro. The invocation counter (#inv_N) is added by the backend. */
+#define codegreen_checkpoint(id, name, type) codegreen__mark(type, name, id)
 
 #ifdef __cplusplus
 }

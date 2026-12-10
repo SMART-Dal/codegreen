@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "measure.schema.json",
+  "title": "`codegreen measure` document; meta is added by the report workstream (optional until then)",
+  "type": "object",
+  "properties": {
+    "meta": {
+      "type": "object",
+      "properties": {"schema_version": {"const": "2"}, "run_id": {"type": "string"}, "started_at": {"type": "string"}, "ended_at": {"type": "string"}, "duration_total_s": {"type": "number"}, "hostname": {"type": "string"}, "measurement_quality": {"type": "string"}, "domain_support": {"type": "string"}, "timeseries": {"type": "object"}},
+      "required": ["schema_version"]
+    },
+    "success": {
+      "type": "boolean"
+    },
+    "file": {
+      "type": "string"
+    },
+    "language": {
+      "type": "string"
+    },
+    "granularity": {
+      "type": "string"
+    },
+    "source_fingerprint": {
+      "type": "string"
+    },
+    "system": {
+      "type": "object"
+    },
+    "summary": {
+      "type": "object"
+    },
+    "instrumentation_points": {
+      "type": "object"
+    },
+    "per_function_energy": {
+      "type": "object"
+    },
+    "checkpoints": {
+      "type": "array"
+    },
+    "checkpoint_mode": {
+      "enum": ["events", "aggregate"]
+    },
+    "timeline": {
+      "type": "object",
+      "properties": {
+        "available": {"type": "boolean"},
+        "reason": {"type": ["string", "null"]}
+      },
+      "required": ["available", "reason"],
+      "additionalProperties": false
+    },
+    "sampler": {
+      "type": ["object", "null"]
+    },
+    "validity": {
+      "type": ["object", "null"]
+    },
+    "optimization_suggestions": {
+      "type": "array"
+    },
+    "instrumentation_audit": {
+      "type": "object"
+    },
+    "error": {
+      "type": "string"
+    }
+  },
+  "required": ["success", "file", "language", "granularity", "summary"],
+  "additionalProperties": true
+}
