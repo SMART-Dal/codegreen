@@ -400,7 +400,7 @@ def test_run_measure_project_and_timeseries_documents_validate():
     assert valid(measure, "measure") and valid({**measure, "meta": META}, "measure") and not valid({**measure, "success": "yes"}, "measure")
     project = {"schema_version": "2", "basis": "sampled", "success": True, "project": "/p", "language": "java", "runs": [{"run_idx": 0, "total_energy_j": 2.0, "functions": {"A.f": FN}}], "hotspots": [{"rank": 1, "function": "A.f"}], "meta": META}
     assert valid(project, "project") and not valid({**project, "runs": [{"run_idx": 0}]}, "project")
-    assert valid([{"t_ns": 0, "energy_j": 0.0, "power_w": 5.0, "domain_w": {"gpu0": 2.5}}], "timeseries") and not valid([], "timeseries")
+    assert valid([{"t_ns": 0, "energy_j": 0.0, "power_w": 5.0, "domain_w": {"gpu0": 2.5}}], "timeseries") and valid([], "timeseries")  # an empty series: no provider initialized, or no sample inside the window
 
 
 def test_cpu_unresolved_calls_keep_a_frame_off_the_probe_basis_and_are_summed():
