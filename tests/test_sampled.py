@@ -650,6 +650,38 @@ def test_source_not_exercised_is_a_structured_failure_and_an_inclusive_appearanc
     assert r.exit_code == 3 or r.exit_code == 0
 
 
+def test_a_single_quoted_argument_keeps_a_command_plain_and_shell_syntax_still_uses_sh():
+    from codegreen.cli.sampled import shell_argv
+    assert shell_argv("java -jar b.jar '^org\\.a\\.B\\.' -f 1") == ["java", "-jar", "b.jar", "^org\\.a\\.B\\.", "-f", "1"]
+    assert shell_argv("a | b") == ["sh", "-c", "a | b"] and shell_argv("echo 'x' && y")[:2] == ["sh", "-c"] and shell_argv('echo "$X"')[:2] == ["sh", "-c"]
+
+
+def test_probe_calls_without_any_sampled_project_frame_are_an_invalid_run(tmp_path, monkeypatch, fake_sampled):
+    """A workload whose sampled run never reaches the project (a forked JVM that failed to start) while the probe pass ran it
+    has no energy basis for any function: NO_ENERGY_BASIS, never a valid report with zero attribution."""
+    import types
+    from codegreen.cli import backends
+    from test_report_audit import _vcp, _vsampler
+    (tmp_path / "w.py").write_text("def heavy():\n    return 1\n\n\ndef main():\n    return heavy()\n\n\nmain()\n")
+    cps = [_vcp("enter:main:a", 0, 0.0, 1), _vcp("enter:heavy:b", 10, 4.0, 11), _vcp("exit:heavy:c", 70, 10.0, 71), _vcp("exit:main:d", 10**9, 10.0, 101)]
+
+    class Fake(backends._EnergyBackend):
+        name = "fake"
+
+        def is_available(self):
+            return True
+
+        def run_project(self, cmd, cwd, checkpoint_file, env, timeout=None):
+            out = f"{backends._NEMB_RESULT_START}\n{json.dumps({'measurements': cps, 'sampler': _vsampler()})}\n{backends._NEMB_RESULT_END}\n"
+            return types.SimpleNamespace(returncode=0, stdout=out.encode(), stderr=b"", cpu_ns=None, warnings={}), 100.0, 1.0
+
+    fake_sampled([[("/usr/lib/x.py", "y", 1)]])
+    monkeypatch.setattr(pj, "_get_energy_backend", lambda: Fake())
+    monkeypatch.setattr(pj.time, "sleep", lambda s: None)
+    r, doc = run_project(tmp_path, monkeypatch, "--basis", "auto", "--build-cmd", "true")
+    assert doc["success"] is False and doc["failure"]["code"] == "NO_ENERGY_BASIS"
+
+
 def test_the_single_process_probe_energy_check_and_the_probe_pass_write_guard(tmp_path, monkeypatch, fake_sampled):
     import types
     from codegreen.cli import backends

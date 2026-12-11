@@ -39,8 +39,10 @@ class SamplerUnavailable(RuntimeError):
 
 
 def shell_argv(cmd: str) -> List[str]:
-    """A command line as an argv a sampler can wrap: its words when it is a plain command, else `sh -c`."""
-    return ["sh", "-c", cmd] if SHELL_META.search(cmd) else shlex.split(cmd)
+    """A command line as an argv a sampler can wrap: its words when it is a plain command, else `sh -c`. Text in single quotes
+    is literal to the shell, so a quoted argument such as a JMH regex '^a\\.B\\.' leaves the command plain: wrapping it in `sh -c` would
+    hide the JVM from the sampler's launcher detection (a JMH jar then gets the agent twice and its fork cannot start)."""
+    return ["sh", "-c", cmd] if SHELL_META.search(re.sub(r"'[^']*'", "''", cmd)) else shlex.split(cmd)
 
 
 class FunctionIndex:
@@ -494,6 +496,8 @@ def run_report(run_idx: int, s: dict, p: Optional[dict], plains: Optional[List[d
     exercised = {f["file"] for f in functions.values() if f.get("sampled_total_samples") or f["calls"]}
     if not exercised:
         validity = _merge_validity(validity, _validity({"SOURCE_NOT_EXERCISED": "no function of the instrumented copy appears in any sampled stack or probe record: the workload ran code outside it (an installed or editable copy of the original?)"}, {}))
+    elif not any(f["primary_basis"] for f in functions.values()):
+        validity = _merge_validity(validity, _validity({"NO_ENERGY_BASIS": "the probe pass called project functions but no function has an energy basis: the sampled run never sampled the project (did its workload or a forked process fail?)"}))
     elif analysed - exercised:
         validity["warnings"]["SOURCE_NOT_EXERCISED"] = f"{len(analysed - exercised)} analysed file(s) appear in no sampled stack and have no probe call, e.g. {sorted(analysed - exercised)[:3]}"
     overhead = None
