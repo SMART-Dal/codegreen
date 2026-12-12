@@ -202,7 +202,7 @@ def test_cap_watch_stops_the_run_only_after_the_early_check_and_when_the_project
     prog = tmp_path / "p.json"
     gpu_calls = []
     pid = lambda n: tmp_path / f"p.json.{n}"
-    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: gpu_calls.append(pid)})(), prog, 100.0, 5.0)
+    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: gpu_calls.append(pid)})(), prog, 100.0, 5.0, 10.0)
     watch(1)
     pid(7).write_text(json.dumps({"checkpoints": 100, "elapsed_s": 2.0, "cap": 1000}))
     watch(1)
@@ -215,11 +215,30 @@ def test_cap_watch_stops_the_run_only_after_the_early_check_and_when_the_project
     assert len(killed) == 1
 
 
+def test_cap_watch_stops_a_run_without_progress_files_past_the_wall_bound(tmp_path, monkeypatch):
+    """A Java or native probe run writes no progress file: the wall bound alone stops it, at max_wall_factor x the sampled wall time."""
+    killed, now = [], [0.0]
+    monkeypatch.setattr(pj.os, "killpg", lambda pgid, sig: killed.append(sig))
+    monkeypatch.setattr(pj.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(pj.time, "monotonic", lambda: now[0])
+    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: None})(), tmp_path / "p.json", 30.0, 5.0, 10.0)
+    now[0] = 299.0
+    watch(1)
+    assert not killed and not watch.tripped and not watch.seen
+    now[0] = 301.0
+    watch(1)
+    assert watch.tripped == {"wall_s": 301.0, "expected_wall_s": 30.0, "max_wall_factor": 10.0} and len(killed) == 1
+    short = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: None})(), tmp_path / "q.json", 0.05, 5.0, 10.0)
+    now[0] += 4.0
+    short(2)
+    assert not short.tripped, "a short run's start-up is not an overrun before early_check_s"
+
+
 def test_cap_watch_sums_the_progress_files_of_every_process_and_ignores_a_file_being_replaced(tmp_path, monkeypatch):
     killed = []
     monkeypatch.setattr(pj.os, "killpg", lambda pgid, sig: killed.append(sig))
     monkeypatch.setattr(pj.os, "getpgid", lambda pid: pid)
-    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: None})(), tmp_path / "p.json", 10.0, 5.0)
+    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: None})(), tmp_path / "p.json", 10.0, 5.0, 10.0)
     for n, c in ((1, 300), (2, 300)):
         (tmp_path / f"p.json.{n}").write_text(json.dumps({"checkpoints": c, "elapsed_s": 6.0, "cap": 1000}))
     (tmp_path / "p.json.3").write_text("{")
@@ -376,7 +395,7 @@ def test_a_forked_child_restarts_its_probe_count_and_elapsed_time(monkeypatch):
 
 
 def test_cap_check_is_unavailable_for_a_runtime_that_writes_no_progress(tmp_path):
-    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: None})(), tmp_path / "none.json", 10.0, 1.0)
+    watch = pj.CapWatch(type("G", (), {"poll_s": 1.0, "__call__": lambda self, pid: None})(), tmp_path / "none.json", 10.0, 1.0, 10.0)
     watch(1)
     assert not watch.seen
     (tmp_path / "none.json.9").write_text(json.dumps({"checkpoints": 1, "elapsed_s": 0.1, "cap": 9}))

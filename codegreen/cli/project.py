@@ -449,16 +449,24 @@ class CapWatch:
     run writes {checkpoints, elapsed_s, cap} as JSON to its own file `<progress file>.<pid>`; the checkpoints of all of them
     are summed (a file being replaced is skipped for that poll), and once the longest elapsed_s >= project.cap.early_check_s the
     run is terminated when checkpoints / elapsed_s x the uninstrumented wall time projects beyond the cap. A runtime that never
-    writes a file leaves `seen` False: the report says cap_check unavailable, it is never taken as a pass."""
+    writes a file leaves `seen` False: the report says cap_check unavailable, it is never taken as a pass. Whatever the runtime
+    writes, a run whose wall time passes max_wall_factor x the uninstrumented wall time, and early_check_s, is terminated (tripped with wall_s): its
+    probe overhead would dominate any attribution, and a runtime without progress files (Java, native) is otherwise unbounded."""
 
-    def __init__(self, gpu: GpuWatch, progress: Path, expected_wall_s: Optional[float], early_s: float):
+    def __init__(self, gpu: GpuWatch, progress: Path, expected_wall_s: Optional[float], early_s: float, max_wall_factor: float):
         self.gpu, self.progress, self.expected, self.early, self.tripped, self.seen = gpu, progress, expected_wall_s, early_s, None, False
-        self.poll_s = gpu.poll_s
+        self.poll_s, self.factor, self.start = gpu.poll_s, max_wall_factor, time.monotonic()
+
+    def stop(self, pid: int, why: dict) -> None:
+        self.tripped = why
+        psutil.Process(pid).terminate() if sys.platform == "win32" else os.killpg(os.getpgid(pid), signal.SIGTERM)
 
     def __call__(self, pid: int) -> None:
         self.gpu(pid)
         if self.tripped or self.expected is None:
             return
+        if (wall := time.monotonic() - self.start) > max(self.early, self.factor * self.expected):   # never before early_check_s: start-up dominates short runs
+            return self.stop(pid, {"wall_s": round(wall, 1), "expected_wall_s": self.expected, "max_wall_factor": self.factor})
         files = []
         for f in self.progress.parent.glob(f"{self.progress.name}.*"):
             try:
@@ -470,8 +478,7 @@ class CapWatch:
         self.seen = True
         p = {"checkpoints": sum(x["checkpoints"] for x in files), "elapsed_s": max(x["elapsed_s"] for x in files), "cap": max(x["cap"] for x in files)}
         if p["elapsed_s"] >= self.early and p["cap"] and p["checkpoints"] / p["elapsed_s"] * self.expected > p["cap"]:
-            self.tripped = {"checkpoints": p["checkpoints"], "elapsed_s": p["elapsed_s"], "cap": p["cap"], "projected": p["checkpoints"] / p["elapsed_s"] * self.expected}
-            psutil.Process(pid).terminate() if sys.platform == "win32" else os.killpg(os.getpgid(pid), signal.SIGTERM)
+            self.stop(pid, {"checkpoints": p["checkpoints"], "elapsed_s": p["elapsed_s"], "cap": p["cap"], "projected": p["checkpoints"] / p["elapsed_s"] * self.expected})
 
     def __getattr__(self, name: str):
         return getattr(self.gpu, name)
@@ -688,7 +695,7 @@ def project_energy(
         chosen = (picked & wanted if wanted is not None else picked) if picked is not None else wanted
 
         # ---- PROBE PASS
-        pruns, instrumented_count, plains, probed = [], 0, [], set()
+        pruns, instrumented_count, plains, probed, overrun = [], 0, [], set(), None
         if probing:
             if overhead_check:
                 try:
@@ -743,17 +750,21 @@ def project_energy(
                 checkpoint_file, sum_file, progress = scratch / "cp.txt", scratch / "cp.sum", scratch / "progress.json"
                 checkpoint_file.touch()
                 sum_file.touch()
-                backend.watch = CapWatch(gpu, progress, sruns[min(run_idx, repeat - 1)]["wall_s"], pcfg["cap"]["early_check_s"])
+                backend.watch = CapWatch(gpu, progress, sruns[min(run_idx, repeat - 1)]["wall_s"], pcfg["cap"]["early_check_s"], pcfg["cap"]["max_wall_factor"])
                 try:
                     run_result, total_energy_j, wall_time = backend.run_project(
                         sampled.harnessed(run_cmd, plains[-1] if plains else None, pcfg["overhead"]["harnesses"], scratch / "harness.json"), str(project_dir), str(checkpoint_file),
                         {**run_env, "CG_CP_CHECKPOINT_FILE": str(sum_file), pcfg["cap"]["progress_file_env"]: str(progress)}, timeout=timeout_s("project", "run_timeout_s"))
                 except RuntimeError as e:
-                    if backend.watch.tripped:
-                        fail("CHECKPOINT_CAP_PREDICTED", f"CHECKPOINT_CAP_PREDICTED: {backend.watch.tripped}; the run was stopped. Instrument fewer functions (--select sampled, --functions)")
-                    fail("PROBE_RUN_FAILED", str(e))
-                if backend.watch.tripped:
-                    fail("CHECKPOINT_CAP_PREDICTED", f"CHECKPOINT_CAP_PREDICTED: {backend.watch.tripped}; the run was stopped. Instrument fewer functions (--select sampled, --functions)")
+                    if not backend.watch.tripped:
+                        fail("PROBE_RUN_FAILED", str(e))
+                if (trip := backend.watch.tripped) and "wall_s" in trip:
+                    if basis == "auto" and not overhead_check:   # the sampled basis stands alone, the report says why
+                        overrun, pruns, probed = trip, [], set()
+                        break
+                    fail("PROBE_OVERRUN", f"PROBE_OVERRUN: {trip}; the probe run was stopped. Instrument fewer functions (--select sampled, --functions)")
+                if trip:
+                    fail("CHECKPOINT_CAP_PREDICTED", f"CHECKPOINT_CAP_PREDICTED: {trip}; the run was stopped. Instrument fewer functions (--select sampled, --functions)")
                 domains = backend.get_last_domain_breakdown()
                 policy = sensors_policy(sensors, gpu, gpu_domains(domains))
                 out_text, err_text = (b.decode("utf-8", errors="replace") if isinstance(b, bytes) else (b or "") for b in (run_result.stdout, run_result.stderr))
@@ -828,6 +839,8 @@ def project_energy(
                     rec_file[name] = str(origin / Path(checkpoint_id_to_file[cp_id]).relative_to(project_dir))
 
         # ---- REPORT
+        if overrun:
+            basis = "sampled"
         all_runs = []
         for run_idx, s in enumerate(sruns):
             all_runs.append(sampled.run_report(run_idx, s, pruns[run_idx] if pruns else None, plains, pruns, basis=basis, index=index, rec_file=rec_file,
@@ -836,7 +849,8 @@ def project_energy(
                                                 vcfg=vcfg, iso_warn=iso_warn, pcfg=pcfg, launcher=launcher, sync_device=sync_device, pinned=bool(pin), probed=probed))
         def tag(r: Dict, key: str) -> Dict[str, str]:
             return {k: f"run {r['run_idx']}: {t}" for k, t in r["validity"][key].items()}
-        validity = _merge_validity(*({"detail": tag(r, "detail"), "warnings": tag(r, "warnings")} for r in all_runs))
+        validity = _merge_validity(*({"detail": tag(r, "detail"), "warnings": tag(r, "warnings")} for r in all_runs),
+                                   *([_validity({}, {"PROBE_OVERRUN": f"the probe run passed {overrun['max_wall_factor']}x the sampled run's {overrun['expected_wall_s']:.1f} s and was stopped; every function has the sampled basis"})] if overrun else []))
         last = all_runs[-1]
         hotspots = list(last["functions"].items())
         meta = report_meta("project", clock, "ok" if validity["status"] == "valid" else "failed", extras={
