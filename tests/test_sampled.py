@@ -234,6 +234,14 @@ def test_cap_watch_stops_a_run_without_progress_files_past_the_wall_bound(tmp_pa
     assert not short.tripped, "a short run's start-up is not an overrun before early_check_s"
 
 
+def test_probe_buffer_holds_every_reading_until_the_probe_run_is_stopped():
+    """3232 s sampled run (kafka JMH), 10 ms readings, stop at 10x: 3.23 M readings; a short run keeps the configured size."""
+    cfg = {"measurement": {"nemb": {"coordinator": {"measurement_buffer_size": 100000, "measurement_interval_ms": 10}},
+                           "project": {"cap": {"early_check_s": 5, "max_wall_factor": 10}}}}
+    assert pj.probe_buffer(3232.0, cfg) == 3232001
+    assert pj.probe_buffer(0.05, cfg) == 100000
+
+
 def test_cap_watch_sums_the_progress_files_of_every_process_and_ignores_a_file_being_replaced(tmp_path, monkeypatch):
     killed = []
     monkeypatch.setattr(pj.os, "killpg", lambda pgid, sig: killed.append(sig))

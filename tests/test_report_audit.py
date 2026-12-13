@@ -2752,6 +2752,13 @@ class TestValidityReplication:
         rc, out = self._measure(tmp_path, "--sensors", "rapl", "5000000", pin="2,3")
         assert rc == 0 and out["validity"]["status"] == "valid" and out["sampler"]["affinity_cpus"] == 2
 
+    def test_buffer_size_env_sets_the_ring_buffer_of_the_measured_run(self, tmp_path):
+        """CODEGREEN_BUFFER_SIZE (the probe pass's per-run capacity, project.probe_buffer) wins over the configured size."""
+        src = _java_workload(tmp_path)
+        p = subprocess.run([*_CG, "measure", "java", src.name, "--json", "--sensors", "rapl", "5000000"], cwd=tmp_path, capture_output=True,
+                           text=True, timeout=300, env={**_cg_env(), "CODEGREEN_BUFFER_SIZE": "123457"})
+        assert json.loads(p.stdout)["sampler"]["buffer_capacity"] == 123457
+
     def test_sub_interval_window_is_below_resolution(self, tmp_path):
         (tmp_path / "tiny.py").write_text("def main():\n    return 1\n\n\nif __name__ == '__main__':\n    main()\n")
         rc, out = self._measure(tmp_path, "--sensors", "rapl", lang="python", src=tmp_path / "tiny.py")

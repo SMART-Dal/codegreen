@@ -6,6 +6,7 @@ import fnmatch
 import functools
 import itertools
 import json
+import math
 import shutil
 import signal
 import sys
@@ -444,6 +445,15 @@ def reports_failures(command):
     return run
 
 
+def probe_buffer(expected_wall_s: float, cfg: dict) -> int:
+    """NEMB ring-buffer capacity of one probe run: every reading up to the run's stop (CapWatch: max_wall_factor x the sampled
+    wall time, never before early_check_s) at the configured interval, so the buffer never wraps; never below the configured size.
+    Readings are appended as they come, so an unused capacity costs no memory."""
+    nemb, cap = cfg["measurement"]["nemb"]["coordinator"], cfg["measurement"]["project"]["cap"]
+    span_s = max(cap["early_check_s"], cap["max_wall_factor"] * expected_wall_s)
+    return max(int(nemb["measurement_buffer_size"]), math.ceil(span_s * 1000 / nemb["measurement_interval_ms"]) + 1)
+
+
 class CapWatch:
     """The launcher's per-poll callback of a probe run: the GPU watch, plus the checkpoint-cap projection. Every process of the
     run writes {checkpoints, elapsed_s, cap} as JSON to its own file `<progress file>.<pid>`; the checkpoints of all of them
@@ -750,7 +760,10 @@ def project_energy(
                 checkpoint_file, sum_file, progress = scratch / "cp.txt", scratch / "cp.sum", scratch / "progress.json"
                 checkpoint_file.touch()
                 sum_file.touch()
-                backend.watch = CapWatch(gpu, progress, sruns[min(run_idx, repeat - 1)]["wall_s"], pcfg["cap"]["early_check_s"], pcfg["cap"]["max_wall_factor"])
+                expected = sruns[min(run_idx, repeat - 1)]["wall_s"]
+                backend.watch = CapWatch(gpu, progress, expected, pcfg["cap"]["early_check_s"], pcfg["cap"]["max_wall_factor"])
+                if expected is not None:
+                    run_env["CODEGREEN_BUFFER_SIZE"] = str(probe_buffer(expected, cfg))
                 try:
                     run_result, total_energy_j, wall_time = backend.run_project(
                         sampled.harnessed(run_cmd, plains[-1] if plains else None, pcfg["overhead"]["harnesses"], scratch / "harness.json"), str(project_dir), str(checkpoint_file),

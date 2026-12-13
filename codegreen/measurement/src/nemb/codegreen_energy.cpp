@@ -137,6 +137,8 @@ EnergyMeter::Impl::Impl(const NEMBConfig& config)
     coordinator_config.measurement_interval = std::chrono::milliseconds(nemb_config.coordinator.measurement_interval_ms);
     coordinator_config.cross_validation_threshold = nemb_config.coordinator.cross_validation_threshold;
     coordinator_config.measurement_buffer_size = nemb_config.coordinator.measurement_buffer_size;
+    if (const char* b = std::getenv("CODEGREEN_BUFFER_SIZE"); b && *b)  // a launcher's choice for this run wins over the config
+        coordinator_config.measurement_buffer_size = static_cast<uint32_t>(std::stoul(b));
     coordinator_config.auto_restart_failed_providers = nemb_config.coordinator.auto_restart_failed_providers;
     coordinator_config.provider_restart_interval = nemb_config.coordinator.provider_restart_interval;
     coordinator_config.max_consecutive_failures = nemb_config.coordinator.max_consecutive_failures;
