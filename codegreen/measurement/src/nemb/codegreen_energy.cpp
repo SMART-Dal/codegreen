@@ -307,10 +307,10 @@ void EnergyMeter::correlate(const std::vector<nemb::SynchronizedReading>& R, std
 }
 
 std::vector<EnergyMeter::CorrelatedCheckpoint> EnergyMeter::Impl::get_checkpoint_measurements(EnergyMeter::SamplerStats* st) {
+    nemb::SynchronizedReading last;
+    bool sampled = coordinator_->sample_now(last);  // before the copy: a long copy must not widen the last gap
     auto readings = coordinator_->get_buffered_readings();
     bool wrapped = coordinator_->buffer_wrapped();
-    nemb::SynchronizedReading last;
-    bool sampled = coordinator_->sample_now(last);
     bool last_ok = sampled && (readings.empty() || last.common_timestamp_ns > readings.back().common_timestamp_ns);
     if (last_ok) readings.push_back(std::move(last));
 
@@ -348,7 +348,7 @@ std::vector<EnergyMeter::CorrelatedCheckpoint> EnergyMeter::Impl::get_checkpoint
         st->buffer_capacity = coordinator_->buffer_capacity();
         st->readings = readings.size();
         st->wrapped = wrapped;
-        st->rejected_readings = coordinator_->rejected_readings() + (sampled && !last_ok ? 1 : 0);
+        st->rejected_readings = coordinator_->rejected_readings();  // a closing sample older than the copy's last reading is simply not needed
         uint64_t calls = checkpoint_calls_.load();
         st->dropped_checkpoints = calls > max_checkpoints_ ? calls - max_checkpoints_ : 0;
         // Gaps over the readings bracketing the root window (first to last marker); the whole sampler life without
@@ -558,14 +558,7 @@ EnergyDifference EnergyMeter::Impl::end_session(uint64_t id) {
 
 std::vector<nemb::SynchronizedReading> EnergyMeter::Impl::get_time_series_since(uint64_t since_ts_ns) const {
     if (!coordinator_) return {};
-    auto all = coordinator_->get_buffered_readings();
-    if (since_ts_ns == 0) return all;
-    std::vector<nemb::SynchronizedReading> filtered;
-    filtered.reserve(all.size());
-    for (auto& r : all) {
-        if (r.common_timestamp_ns >= since_ts_ns) filtered.push_back(r);
-    }
-    return filtered;
+    return coordinator_->get_readings_since(since_ts_ns);
 }
 
 bool EnergyMeter::Impl::set_buffer_size(size_t n) {

@@ -450,6 +450,25 @@ std::vector<SynchronizedReading> MeasurementCoordinator::ordered_readings_locked
     size_t start = buffer_full_.load(std::memory_order_acquire) ? buffer_write_index_.load(std::memory_order_acquire) : 0;
     for (size_t i = 0; i < readings_buffer_.size(); ++i)
         result.push_back(readings_buffer_[(start + i) % readings_buffer_.size()]);
+    std::lock_guard<std::mutex> p(pending_mutex_);  // newer than every buffered reading
+    result.insert(result.end(), pending_.begin(), pending_.end());
+    return result;
+}
+
+std::vector<SynchronizedReading> MeasurementCoordinator::get_readings_since(uint64_t since_ns) const {
+    std::lock_guard<std::mutex> lock(readings_mutex_);
+    const size_t n = readings_buffer_.size(), start = buffer_full_.load(std::memory_order_acquire) ? buffer_write_index_.load(std::memory_order_acquire) : 0;
+    auto at = [&](size_t i) -> const SynchronizedReading& { return readings_buffer_[(start + i) % n]; };
+    size_t lo = 0, hi = n;  // first logical index with a timestamp >= since_ns
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (at(mid).common_timestamp_ns < since_ns) lo = mid + 1; else hi = mid; }
+    std::vector<SynchronizedReading> result;
+    result.reserve(n - lo);
+    for (size_t i = lo; i < n; ++i) result.push_back(at(i));
+    {
+        std::lock_guard<std::mutex> p(pending_mutex_);
+        for (const auto& r : pending_) if (r.common_timestamp_ns >= since_ns) result.push_back(r);
+    }
+    if (!result.empty()) atomic_max(read_upto_ns_, static_cast<int64_t>(result.back().common_timestamp_ns));
     return result;
 }
 
@@ -472,12 +491,16 @@ bool MeasurementCoordinator::set_buffer_size(size_t size) {
     if (size == 0) return false;
     std::lock_guard<std::mutex> lock(readings_mutex_);
     auto ordered = ordered_readings_locked();
+    { std::lock_guard<std::mutex> p(pending_mutex_); pending_.clear(); }  // now in `ordered`
     bool dropped = ordered.size() > size;
     if (dropped) ordered.erase(ordered.begin(), ordered.end() - static_cast<std::ptrdiff_t>(size));
     readings_buffer_ = std::move(ordered);
     readings_buffer_.reserve(size);
     buffer_write_index_.store(0, std::memory_order_release);
-    if (dropped) buffer_full_.store(true, std::memory_order_release);
+    if (dropped) {
+        buffer_full_.store(true, std::memory_order_release);
+        if (static_cast<int64_t>(ordered.front().common_timestamp_ns) > read_upto_ns_.load() + 1) lost_unread_.store(true);  // conservative: an unread reading may be gone
+    }
     config_.measurement_buffer_size = static_cast<uint32_t>(size);
     return true;
 }
@@ -725,7 +748,23 @@ void MeasurementCoordinator::apply_real_time_filtering(SynchronizedReading& read
 }
 
 void MeasurementCoordinator::buffer_reading(const SynchronizedReading& reading) {
-    std::lock_guard<std::mutex> lock(readings_mutex_);
+    // The sampler never waits on a reader: a reader copies the whole buffer under readings_mutex_, which delayed the next reading
+    // by tens of ms on a full buffer (SAMPLER_STARVED). A reading taken meanwhile waits in pending_ (readers include it) and is
+    // appended, in order, at the next uncontended reading.
+    std::unique_lock<std::mutex> lock(readings_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        std::lock_guard<std::mutex> p(pending_mutex_);
+        pending_.push_back(reading);
+        return;
+    }
+    std::vector<SynchronizedReading> waiting;
+    { std::lock_guard<std::mutex> p(pending_mutex_); waiting.swap(pending_); }
+    for (const auto& r : waiting) append_locked(r);
+    append_locked(reading);
+    readings_condition_.notify_one();
+}
+
+void MeasurementCoordinator::append_locked(const SynchronizedReading& reading) {
     if (config_.on_reading) config_.on_reading(reading);
 
     if (readings_buffer_.size() < config_.measurement_buffer_size) {
@@ -733,12 +772,11 @@ void MeasurementCoordinator::buffer_reading(const SynchronizedReading& reading) 
     } else {
         // Circular buffer - overwrite oldest
         size_t write_idx = buffer_write_index_.load(std::memory_order_relaxed);
+        if (static_cast<int64_t>(readings_buffer_[write_idx].common_timestamp_ns) > read_upto_ns_.load()) lost_unread_.store(true, std::memory_order_release);
         readings_buffer_[write_idx] = reading;
         buffer_write_index_.store((write_idx + 1) % config_.measurement_buffer_size, std::memory_order_release);
         buffer_full_.store(true, std::memory_order_release);
     }
-
-    readings_condition_.notify_one();
 }
 
 void MeasurementCoordinator::check_provider_health() {

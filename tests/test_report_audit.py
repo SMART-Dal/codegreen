@@ -3553,6 +3553,35 @@ class TestNembCore:
         assert rt.nemb_source_build_id() in (None, build_id)
         assert not hasattr(rt, "_find_nemb_library")
 
+    @pytest.mark.parametrize("drain", [True, False])
+    def test_a_drained_ring_buffer_loses_nothing_and_its_readers_never_delay_the_sampler(self, drain):
+        """A drain (nemb_get_time_series_json since its cursor) copies only its new readings, so the sampler keeps its interval;
+        overwriting a drained reading is no loss: wrapped only when an unread reading was overwritten (kafka b36e3c2: an hour of
+        drained readings in a 100000-reading ring was reported BUFFER_WRAPPED, and whole-buffer copies starved the sampler)."""
+        rt = self._rt()
+        lib = rt.load_nemb_library()
+        if lib is None:
+            pytest.skip("no libcodegreen-nemb on this host")
+        script = (
+            "import ctypes, json, sys, time\n"
+            f"lib = ctypes.CDLL({lib._name!r})\n"
+            "lib.nemb_get_time_series_json.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64]\n"
+            "assert lib.nemb_initialize() == 1\n"
+            "lib.nemb_set_measurement_interval_ms(1); lib.nemb_set_buffer_size(2000)\n"
+            "buf, ts, end = ctypes.create_string_buffer(1 << 24), [], time.monotonic() + 6\n"
+            "while time.monotonic() < end:\n"
+            "    time.sleep(0.2)\n"
+            f"    if {drain}:\n"
+            "        lib.nemb_get_time_series_json(buf, 1 << 24, ts[-1] + 1 if ts else 0)\n"
+            "        ts += [r['t_ns'] for r in json.loads(buf.value.decode() or '[]')]\n"
+            "lib.nemb_get_checkpoints_json(buf, 1 << 24)\n"
+            "s = json.loads(buf.value.decode())['sampler']\n"
+            "print(json.dumps({'n': len(ts), 'gap': max((b - a for a, b in zip(ts, ts[1:])), default=0), 'wrapped': s['wrapped'], 'max_gap': s['max_gap_ns']}))\n")
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=_cg_env())
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        assert out["wrapped"] is not drain and out["max_gap"] < 3e6
+        assert not drain or (out["n"] > 2000 * 2 and out["gap"] < 3e6), "every reading of a drained session survives, at its interval"
+
     @pytest.mark.parametrize("abi,version", [(4, "match"), (5, "9.9.9"), (5, None)])
     @pytest.mark.parametrize("origin", ["package", "env"])
     def test_loader_fails_loud_on_mismatch_from_any_path(self, tmp_path, monkeypatch, origin, abi, version):

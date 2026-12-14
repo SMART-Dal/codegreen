@@ -167,6 +167,9 @@ public:
      * @return Vector of synchronized readings in chronological order
      */
     std::vector<SynchronizedReading> get_buffered_readings() const;
+    /** Readings at or after since_ns, chronological; copies only those (a drain costs its new readings, not the buffer) and
+     *  marks them read: overwriting a read reading is no loss (buffer_wrapped). */
+    std::vector<SynchronizedReading> get_readings_since(uint64_t since_ns) const;
     
     /**
      * @brief Resize the circular buffer, keeping the newest readings in order. Readings that no
@@ -225,7 +228,7 @@ public:
     bool is_running() const { return running_.load(); }
 
     /** @brief True once the ring buffer has overwritten its oldest reading. */
-    bool buffer_wrapped() const { return buffer_full_.load(); }
+    bool buffer_wrapped() const { return lost_unread_.load(); }  ///< a reading was overwritten before any reader had it
     /** @brief Sampler readings not buffered because a provider failed. */
     uint64_t rejected_readings() const { return rejected_readings_.load(); }
     std::chrono::milliseconds measurement_interval() const { return std::chrono::milliseconds(interval_ms_.load()); }
@@ -287,8 +290,12 @@ private:
     mutable std::mutex readings_mutex_;
     std::condition_variable readings_condition_;
     std::vector<SynchronizedReading> readings_buffer_;
+    mutable std::mutex pending_mutex_;                 ///< guards pending_; taken after readings_mutex_, never before it
+    std::vector<SynchronizedReading> pending_;         ///< readings taken while a reader held readings_mutex_, oldest first
     std::atomic<size_t> buffer_write_index_{0};
     std::atomic<bool> buffer_full_{false};
+    std::atomic<bool> lost_unread_{false};
+    mutable std::atomic<int64_t> read_upto_ns_{0};      ///< newest timestamp a get_readings_since caller received
     std::atomic<uint64_t> rejected_readings_{0};
     std::atomic<int64_t> interval_ms_, interval_ms_min_, interval_ms_max_;
     std::atomic<uint64_t> interval_gen_{0};  // bumped on every interval change; wakes a sleeping sampler
@@ -356,6 +363,7 @@ private:
      * @param reading Synchronized reading to buffer
      */
     void buffer_reading(const SynchronizedReading& reading);
+    void append_locked(const SynchronizedReading& reading);  ///< caller holds readings_mutex_
 
     /** @brief Buffered readings in chronological order; caller holds readings_mutex_. */
     std::vector<SynchronizedReading> ordered_readings_locked() const;
