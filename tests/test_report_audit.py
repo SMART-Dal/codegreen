@@ -3566,7 +3566,7 @@ class TestNembCore:
             "import ctypes, json, sys, time\n"
             f"lib = ctypes.CDLL({lib._name!r})\n"
             "lib.nemb_get_time_series_json.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64]\n"
-            "assert lib.nemb_initialize() == 1\n"
+            "if lib.nemb_initialize() != 1: print('NO_PROVIDER'); sys.exit(0)\n"
             "lib.nemb_set_measurement_interval_ms(1); lib.nemb_set_buffer_size(2000)\n"
             "buf, ts, end = ctypes.create_string_buffer(1 << 24), [], time.monotonic() + 6\n"
             "while time.monotonic() < end:\n"
@@ -3578,6 +3578,9 @@ class TestNembCore:
             "s = json.loads(buf.value.decode())['sampler']\n"
             "print(json.dumps({'n': len(ts), 'gap': max((b - a for a, b in zip(ts, ts[1:])), default=0), 'wrapped': s['wrapped'], 'max_gap': s['max_gap_ns']}))\n")
         r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=_cg_env())
+        assert r.returncode == 0 and r.stdout.strip(), r.stderr
+        if r.stdout.strip() == "NO_PROVIDER":
+            pytest.skip("NEMB finds no energy provider on this host")
         out = json.loads(r.stdout.strip().splitlines()[-1])
         assert out["wrapped"] is not drain and out["max_gap"] < 3e6
         assert not drain or (out["n"] > 2000 * 2 and out["gap"] < 3e6), "every reading of a drained session survives, at its interval"

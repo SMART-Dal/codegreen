@@ -493,14 +493,14 @@ bool MeasurementCoordinator::set_buffer_size(size_t size) {
     auto ordered = ordered_readings_locked();
     { std::lock_guard<std::mutex> p(pending_mutex_); pending_.clear(); }  // now in `ordered`
     bool dropped = ordered.size() > size;
-    if (dropped) ordered.erase(ordered.begin(), ordered.end() - static_cast<std::ptrdiff_t>(size));
+    if (dropped) {  // the newest dropped reading decides, as an overwrite does in append_locked
+        if (static_cast<int64_t>(ordered[ordered.size() - size - 1].common_timestamp_ns) > read_upto_ns_.load()) lost_unread_.store(true, std::memory_order_release);
+        ordered.erase(ordered.begin(), ordered.end() - static_cast<std::ptrdiff_t>(size));
+    }
     readings_buffer_ = std::move(ordered);
     readings_buffer_.reserve(size);
     buffer_write_index_.store(0, std::memory_order_release);
-    if (dropped) {
-        buffer_full_.store(true, std::memory_order_release);
-        if (static_cast<int64_t>(ordered.front().common_timestamp_ns) > read_upto_ns_.load() + 1) lost_unread_.store(true);  // conservative: an unread reading may be gone
-    }
+    if (dropped) buffer_full_.store(true, std::memory_order_release);
     config_.measurement_buffer_size = static_cast<uint32_t>(size);
     return true;
 }
