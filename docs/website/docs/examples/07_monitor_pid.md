@@ -42,7 +42,7 @@ codegreen monitor --pid 1234 -d 30 --attribution-mode cpu_percent
 
 ## Output
 
-From a 128-CPU AMD EPYC host:
+Sample output on the reference host:
 
 ```text
 {

@@ -36,7 +36,7 @@ The script:
 
 ## Output
 
-From a run on an AMD EPYC host (endpoint port varies):
+Sample output on the reference host (endpoint port varies):
 
 ```text
 {

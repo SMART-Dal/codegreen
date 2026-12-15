@@ -4,7 +4,7 @@ Complete reference for the `codegreen` command-line interface.
 
 `codegreen --help` groups the commands into four panels: **Measurement**
 (`measure`, `analyze`, `run`, `monitor`, `project`, `timeline`), **Setup**
-(`init`, `config`, `init-sensors`), **Diagnostics** (`info`, `capabilities`,
+(`init`, `config`, `init-sensors`, `calibrate`), **Diagnostics** (`info`, `capabilities`,
 `doctor`) and **Validation** (`validate`, `benchmark`). One more command,
 `measure-workload`, is hidden from the help but works. Every command accepts `-h`/`--help`.
 
@@ -19,7 +19,7 @@ codegreen [OPTIONS] COMMAND [ARGS]...
 | `--debug, --verbose` | Verbose diagnostic output (sets `CODEGREEN_DEBUG=1`, which also shows the native library's provider messages) |
 | `--config PATH` | Configuration file to use (sets `CODEGREEN_CONFIG`) |
 | `-v, --version` | Show version and exit |
-| `--log-level [DEBUG|INFO|WARNING|ERROR]` | Accepted; has no effect in 0.6.0 (it sets `CODEGREEN_LOG_LEVEL`, which nothing reads) |
+| `--log-level [DEBUG|INFO|WARNING|ERROR]` | Accepted and ignored |
 | `--install-completion` | Install shell completion |
 | `--show-completion` | Print shell completion script |
 | `-h, --help` | Show help message |
@@ -40,7 +40,7 @@ codegreen measure [OPTIONS] LANGUAGE:{python|cpp|java|c|javascript} SCRIPT [ARGS
 |--------|-------------|
 | `-o, --output PATH` | Also write the `--json` report to this file |
 | `-s, --sensors [rapl|nvidia|amd_gpu|amd_cpu]` | Sensors to measure (repeatable; the keys of `measurement.sensor_providers`). Default: `measurement.default_sensors` |
-| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`); NEMB's sampler runs on one CPU outside them (`measurement.nemb.coordinator.sampler_cpu`), which the measured process is also allowed. See [`--cores`](#--cores) |
+| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`); NEMB's sampler runs on one CPU outside them (`measurement.nemb.coordinator.sampler_cpu`), which the measured process is also allowed. See [`--cores`](#-cores) |
 | `--compiler-flags TEXT` | Compiler flags (C/C++/Java), default `languages.<lang>.compiler_flags` (`-O2` for C/C++); recorded in `meta.build` |
 | `--log-dir PATH` | Save the workload's full stdout/stderr here (the console shows a tail and the path) |
 | `-g, --granularity [coarse|fine]` | Instrumentation level (default: coarse) |
@@ -70,8 +70,9 @@ passes them to the measured process as `CODEGREEN_PROVIDERS`, one group per
 sensor written as alternatives (`rapl` -> `intel_rapl|amd_rapl`: the first that
 initializes). Only those providers are summed. A requested sensor whose
 providers all fail to initialize makes the run invalid (`NEMB_INIT_FAILED`).
-With the default `"all"`, every provider that initializes is summed; a total
-that mixes GPU and CPU providers carries the warning `GPU_IN_TOTAL`. Use
+With the default `"auto"`, every provider that initializes is measured and a
+GPU counts in the total only when the run used it
+([sensor selection](energy-measurement.md#providers-and-sensors)). Use
 `--sensors rapl` for CPU-only energy. The same option exists on `run` and
 `project`.
 
@@ -115,7 +116,7 @@ codegreen measure python script.py -g fine --export-plot energy.html
 codegreen measure python script.py -g fine --export-plot energy.png
 
 # Multiple sensors with JSON output
-codegreen measure python ml_train.py --sensors rapl nvidia --json
+codegreen measure python ml_train.py -s rapl -s nvidia --json
 
 # C++ program with arguments
 codegreen measure cpp main.cpp 5000
@@ -147,10 +148,10 @@ Use `--` before commands that have their own flags; otherwise flags such as
 | `--validate / --no-validate` | Execute the command once, unmeasured, before measuring (default: validate; `runs.validation_run` records whether it ran). A failing command is also caught by the first measured run |
 | `--validate-timeout INTEGER` | Seconds allowed for the validation run (default: `measurement.run_path.unmeasured_timeout_s`) |
 | `--timeout INTEGER` | Per-run limit in seconds (default: `measurement.run_path.timeout_s`, none) |
-| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`); NEMB's sampler runs outside them. See [`--cores`](#--cores) |
+| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`); NEMB's sampler runs outside them. See [`--cores`](#-cores) |
 | `--log-dir PATH` | Save the workload's full stdout/stderr here |
 | `--idle-probe` | Run `codegreen calibrate idle` first (`calibration.idle.duration_s`) so the report carries the dynamic/static split |
-| `-s, --sensors [rapl|nvidia|amd_gpu|amd_cpu|auto|all]` | Sensors measured (default `auto`: all domains are measured and reported, a GPU domain counts in the headline energy only when a process of the run appeared in the NVML process list; `sensors` records the evidence; without usable evidence (library lacks `nemb_gpu_processes_json`, source errors, a run shorter than one poll) the GPU stays in the total with the warning `GPU_EVIDENCE_UNAVAILABLE`; an excluded GPU sets `GPU_EXCLUDED` instead of `GPU_IN_TOTAL`; `all` always sums it) |
+| `-s, --sensors [rapl|nvidia|amd_gpu|amd_cpu]` | Sensors summed into the energy (repeatable; default: `measurement.default_sensors`). With the default `auto`, a GPU counts in the total only when the run used it; see [sensor selection](energy-measurement.md#providers-and-sensors) |
 
 **Output.** Mean energy with standard deviation, min/max range, 95 %
 confidence interval and coefficient of variation; mean time and power; the
@@ -252,7 +253,7 @@ codegreen project [OPTIONS] LANGUAGE:{python|cpp|java|c|javascript} PROJECT_DIR
 | `-r, --run-cmd TEXT` | Run command, executed in `PROJECT_DIR` (e.g. `java -jar target/benchmarks.jar`); required |
 | `-s, --source-glob TEXT` | Source file glob pattern, project-relative (repeatable) |
 | `-g, --granularity [coarse|fine]` | Instrumentation level (default: fine) |
-| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`) through the launcher; see [`--cores`](#--cores) |
+| `--cores TEXT` | Pin the workload to these CPUs (e.g. `0-7`) through the launcher; see [`--cores`](#-cores) |
 | `-n, --repeat INTEGER` | Measurement repetitions, `measurement.project.cooldown_s` apart (default: 1) |
 | `--json` | Output as JSON |
 | `--no-cleanup` | Keep the temporary instrumented copy (a `--workdir` is always kept) |
@@ -497,8 +498,14 @@ only reached while it is still in the process tree.
 ### `calibrate`
 
 ```bash
-codegreen calibrate idle [--duration SECONDS] [--json]
+codegreen calibrate idle [OPTIONS]
 ```
+
+| Option | Description |
+|--------|-------------|
+| `-s, --sensors [rapl|amd_cpu|nvidia|amd_gpu]` | Sensors the probe samples (repeatable; default: `measurement.default_sensors`). Calibrate the ones your measurements use |
+| `-d, --duration FLOAT` | Probe seconds per configuration (default: `calibration.idle.duration_s`) |
+| `--json` | Print only the calibration document on stdout |
 
 Measures idle power per top-level energy domain for `calibration.idle.duration_s` seconds (60) in every configuration
 of `calibration.configurations` and writes one document to `calibration.path` (default `~/.codegreen/calibration.json`)
@@ -580,9 +587,10 @@ the program's truth.
 codegreen validate [OPTIONS] [PROGRAM]...
 ```
 
+`PROGRAM...` names the programs to run (default: every program of `validate.programs`).
+
 | Option | Description |
 |--------|-------------|
-| `PROGRAM...` | Programs to run (default: every program of `validate.programs`) |
 | `-o, --output PATH` | Write the machine-readable report (`validate.schema.json`) |
 | `--json` | Print only the report on stdout |
 | `--list` | List the programs and exit |
@@ -598,6 +606,7 @@ are `PASS` or `UNINFORMATIVE`, else `FAIL` when one failed, else `PARTIAL`. The 
 | 0 | Success |
 | 1 | Error: bad arguments, a failed `project` build, a `run` command that exits non-zero, no energy read at all, `--budget` exceeded, a `validate` criterion that FAILs |
 | 2 | `validate`: no criterion PASSed (everything UNAVAILABLE or UNINFORMATIVE), or an unknown program name |
+| 3 | `calibrate idle`: the host was busier than `calibration.idle.max_host_busy_cpus` during a probe |
 | 3 | `measure`, `run`, `project` (and `measure-workload`): invalid measurement (`measurement.report.validity.fail_on_invalid`, default `true`). For `measure` this includes a program that does not compile (`COMPILE_FAILED`), crashes (`INCOMPLETE_CRASH`) or times out (`INCOMPLETE_TIMEOUT`) |
 
 `monitor` and the Python API do not change the exit code; read their

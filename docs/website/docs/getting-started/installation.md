@@ -12,7 +12,7 @@ Wheels include the native backend (`libcodegreen-nemb`), so nothing is compiled:
 |---|---|
 | Linux x86_64 (manylinux_2_28) | 3.9-3.13 |
 | Linux aarch64 (manylinux_2_28) | 3.10-3.13 |
-| macOS arm64 (Apple Silicon) | 3.10-3.13 |
+| macOS arm64 (Apple Silicon) | 3.10, 3.12, 3.13 (no 3.11 wheel, pip builds it from the source distribution) |
 | Windows x86_64 | 3.10-3.13 |
 
 Other platforms install from source.
@@ -66,7 +66,7 @@ and `codegreen capabilities energy` report which ones initialize on your host.
 | `amd_rapl` | AMD CPUs | RAPL MSRs (`/dev/cpu/0/msr`; needs the `msr` module, read access and `CAP_SYS_RAWIO`). AMD has no separate DRAM counter |
 | `nvidia_gpu` | NVIDIA GPUs | NVML (`libnvidia-ml.so.1`; set `CODEGREEN_NVML_PATH` if it is not found) |
 | `amd_gpu` | AMD GPUs | ROCm SMI |
-| `arm_eas` | ARM SoCs | hwmon SoC energy counter (`scmi_energy` or `arm_energy`, `energy1_input`). It has no `--sensors` name, so only the default `"all"` includes it |
+| `arm_eas` | ARM SoCs | hwmon SoC energy counter (`scmi_energy` or `arm_energy`, `energy1_input`). It has no `--sensors` name, so only `"auto"` (the default) and `"all"` include it |
 
 On AMD CPUs `intel_rapl` and `amd_rapl` read the same package counter; NEMB
 uses one of them and skips the other (`codegreen doctor` shows which).

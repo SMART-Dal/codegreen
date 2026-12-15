@@ -56,12 +56,9 @@ long enough to be resolved (see [Per-function quality](../user-guide/cli-referen
 
 ## 3. Get a trustworthy number
 
-- **Choose the sensors.** Without `--sensors`, CodeGreen sums every provider
-  that initializes (`measurement.default_sensors` is `"all"`), so on a host
-  with a GPU the total includes GPU energy and carries the warning
-  `GPU_IN_TOTAL`. `--sensors rapl` measures the CPU package only. To make that
-  the default, set `measurement.default_sensors` to `["rapl"]`
-  ([Configuration](configuration.md)).
+- **Choose the sensors.** Without `--sensors`, CodeGreen measures every
+  provider and counts a GPU in the total only when your run used it
+  ([sensor selection](../user-guide/energy-measurement.md#providers-and-sensors)). `--sensors rapl` measures the CPU package only.
 - **Check the verdict.** Every result ends with `Validity: valid`, or with
   `invalid_measurement:` and the reasons. An invalid measurement exits with
   code 3 instead of 0.
@@ -74,15 +71,14 @@ long enough to be resolved (see [Per-function quality](../user-guide/cli-referen
 ```console
 $ codegreen measure python short.py --sensors rapl     # main() sums 10 000 integers
 ...
-Energy: 0.0000 J
+Energy: 0.0081 J
 Time:   0.0001 s
-Power:  0.00 W
+Power:  74.72 W
 
   Function                         Excl J     Incl J    Calls  Quality
-  main                             0.0000     0.0000        1  below_resolution
-invalid_measurement: TOTAL_BELOW_RESOLUTION,ZERO_ENERGY
-  TOTAL_BELOW_RESOLUTION: root window spans 0 reading(s) < 2
-  ZERO_ENERGY: root window measured 0 J
+  main                             0.0084     0.0084        1  below_resolution
+invalid_measurement: TOTAL_BELOW_RESOLUTION
+  TOTAL_BELOW_RESOLUTION: the window holds 0.0 update(s) of intel_rapl (< 5 for a headline provider)
 $ echo $?
 3
 ```

@@ -26,8 +26,8 @@ Measure the CPU package only, unless `--sensors` says otherwise:
 ```
 
 The sensor names are `rapl`, `amd_cpu`, `nvidia` and `amd_gpu`
-(`measurement.sensor_providers`). The default, `"all"`, sums every provider
-that initializes, GPUs included.
+(`measurement.sensor_providers`). The default, `"auto"`, counts a GPU only
+when the run used it; see [sensor selection](../user-guide/energy-measurement.md#providers-and-sensors).
 
 Sample the counters every 5 ms instead of 10 ms (finer per-function
 resolution, more sampler overhead):

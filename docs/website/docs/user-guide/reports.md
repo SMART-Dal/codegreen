@@ -18,8 +18,9 @@ codes are described in
 ## The `measure` JSON report
 
 `codegreen measure python sums.py -g fine --sensors rapl --json`, with the
-instrumentation points and most checkpoints and sampler fields removed (the
-program is in the [Quick Start](../getting-started/quickstart.md)):
+instrumentation points, `meta` and most sampler fields removed (the
+program is in the [Quick Start](../getting-started/quickstart.md)). The default
+`probe_mode` is `aggregate`, so `checkpoints` is empty:
 
 ```json
 {
@@ -50,14 +51,16 @@ program is in the [Quick Start](../getting-started/quickstart.md)):
     "cube_sum":   {"energy_j": 21.203057, "inclusive_j": 21.203057, "exclusive_j": 21.203057,
                    "wall_time_s": 0.274162696, "avg_power_w": 77.34, "calls": 1, "quality": "measured"}
   },
-  "checkpoints": [
-    {"checkpoint_id": "enter:main:function_enter_main_8_1#inv_1_t15540708132652139232",
-     "timestamp": 37132208765435856, "joules": 2.526685902262177, "watts": 0.12192525190311514,
-     "ri": 2, "clamp": "none", "provider_j": {"intel_rapl": 2.526685902262177}}
-  ],
+  "checkpoints": [],
+  "checkpoint_mode": "aggregate",
+  "timeline": {"available": false, "reason": "the run was recorded in measurement.nemb.probe_mode aggregate, ..."},
   "sampler": {"interval_ms": 10, "buffer_capacity": 100000, "marker_reads": "interpolated", "providers": []},
+  "excluded_domains": [],
   "validity": {"status": "valid", "reasons": [], "detail": {}, "warnings": {}},
   "optimization_suggestions": [],
+  "sensors": {"mode": "explicit", "gpu_excluded": [], "gpu_unverified": [], "gpu_evidence": {}},
+  "domains_split": null,
+  "idle": {"status": "domains_unavailable", "detail": "..."},
   "instrumentation_audit": {"prospects_detected": 6, "fine_runtime_checkpoints": 10, "fallback_to_coarse": false}
 }
 ```
@@ -73,8 +76,16 @@ program is in the [Quick Start](../getting-started/quickstart.md)):
 | `per_function_energy.<f>.energy_j` | Same as `inclusive_j` |
 | `per_function_energy.<f>.wall_time_s`, `calls`, `avg_power_w` | Time summed over calls, call count, `inclusive_j / wall_time_s` |
 | `per_function_energy.<f>.quality` | `measured`, `aggregate_only`, `below_resolution`, `gap_spanned` or `provider_lost` ([Per-function quality](cli-reference.md#per-function-quality)) |
-| `checkpoints[]` | The NEMB markers; see [Auto-instrumenter output format](../api/python.md#auto-instrumenter-output-format) |
+| `checkpoints[]` | The NEMB markers; empty in `aggregate` mode. See [Auto-instrumenter output format](../api/python.md#auto-instrumenter-output-format) |
+| `checkpoint_mode` | `aggregate` (default: per-frame sums, no marker list) or `events` (every marker stored) |
+| `timeline.available`, `timeline.reason` | `true` only in `events` mode. Otherwise `reason` says the run kept no marker list |
+| `source_fingerprint`, `system` | SHA-256 of the source, and kernel, CPU model and governor of the host |
 | `sampler`, `validity` | Sampler statistics and the verdict ([field list](cli-reference.md#exit-codes-and-measurement-validity)) |
+| `excluded_domains` | Domains left out of the headline total (for example a GPU the run did not use) |
+| `sensors` | The sensor policy: `mode` (`auto` or `explicit`), `gpu_excluded`, `gpu_unverified` and the GPU evidence |
+| `domains_split`, `idle` | Always `null` and `domains_unavailable` for `measure`. Use `run` or `project` for the dynamic and static split |
+| `meta` | Run id, timestamps, host, `build`, `cores` and `log_dir` |
+| `error` | Present when the run failed or recorded fewer than two checkpoints |
 | `instrumentation_audit` | Instrumentation points found, checkpoints recorded, and whether a fine run fell back to coarse |
 
 Without `--json`, the per-function table prints `Excl J`, `Incl J`, `Calls`
@@ -103,7 +114,11 @@ installed tools and the source tree that change with them, and `timeline` writes
 
 ## Energy timeline plot
 
-`--export-plot PATH` on `measure` renders the checkpoints. The format follows
+`--export-plot PATH` on `measure` renders the checkpoints. A timeline needs
+every marker, so this run is recorded in `probe_mode` `events` automatically
+(the setting is changed for that run only, and the command prints a note
+unless `--json` is given). Without `--export-plot` the default `aggregate`
+mode keeps no markers and the report has `timeline.available: false`. The format follows
 the extension: `.html` (Plotly, interactive) or `.png` / `.pdf` (matplotlib);
 any other extension, or none, writes HTML to the path with its extension
 replaced by `.html`.

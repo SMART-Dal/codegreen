@@ -4,7 +4,7 @@ If you use CodeGreen in your research or project, please cite the following pape
 
 ## Primary Citation
 
-For the CodeGreen tool -- precision, portability, and cross-platform energy measurement:
+For the CodeGreen tool, covering precision, portability and cross-platform energy measurement:
 
 ```bibtex
 @article{rajput2026codegreen,
@@ -14,6 +14,10 @@ For the CodeGreen tool -- precision, portability, and cross-platform energy meas
   year={2026}
 }
 ```
+
+## Software
+
+To cite the software itself, use the Zenodo DOI [10.5281/zenodo.18371771](https://doi.org/10.5281/zenodo.18371771). The repository also ships a [`CITATION.cff`](https://github.com/SMART-Dal/codegreen/blob/main/CITATION.cff) file, which GitHub renders as a "Cite this repository" entry.
 
 ## Related Research
 

@@ -32,13 +32,13 @@ are judged against what each thread actually consumed; the nominal values in the
 exists. A run whose line gives a function of positive nominal truth no CPU time (its thread died) is the `FAIL` criterion
 `truth`, never judged against. The thread programs keep the thread mix constant over the run (their threads start together and
 do equal work): under package-level RAPL, waking a core costs a near-fixed power, so energy per CPU second depends on how many
-threads run, and CPU-time truth equals energy truth only while that number does not change. A changing mix is covered by the
-test `test_java_probe_weights_stay_unbiased_when_threads_start_and_stop_mid_run` (tests/test_instrumentation.py), where 1, then
-4, then 1 thread run against a fake RAPL counter of constant power and the probe weights must match the CPU shares.
+threads run, and CPU-time truth equals energy truth only while that number does not change. A changing mix is covered by a
+unit test in the source tree, where 1, then 4, then 1 thread run against a fake RAPL counter of constant power and the probe
+weights must match the CPU shares.
 
 ### What each program costs
 
-One size cannot serve both bases, so the fine serial programs set their run arguments per basis (`validate.programs.<name>.args_by_basis`, substituted for `{args}` in `run_cmd`). The nominal truth is the iteration counts the program writes itself (`a` 3 : `b` 1 at every size), so the size does not change it. Plain run times are from the reference host (one `codegreen project` run, wall time).
+One size cannot serve both bases, so the fine serial programs set their run arguments per basis (`validate.programs.<name>.args_by_basis`, substituted for `{args}` in `run_cmd`). The nominal truth is the iteration counts the program writes itself (`a` 3 : `b` 1 at every size), so the size does not change it. The run times and costs below were measured on the development host (one `codegreen project` run, wall time) and change with the machine.
 
 | Program | Basis | Arguments (total, per call) | Plain run | Cost |
 |---|---|---|---|---|
@@ -53,12 +53,12 @@ One size cannot serve both bases, so the fine serial programs set their run argu
 ## What is checked
 
 Every program is run through `codegreen project` once per basis: `sampled` (timed stack samples, the default) and
-`instrumented` (probes, with `--basis probe --overhead-check`). Bases with identical project arguments share one run.
+`instrumented` (probes, with `--basis probe --overhead-check`). The `instrumented` basis is the probe basis. Bases with identical project arguments share one run.
 
 | Check | Criterion |
 |---|---|
 | `shares` | each function's share of the dynamic energy is within `validate.max_abs_err` (0.05) of its truth. For a program without `groups` the measured shares are normalised over the truth functions (start-up and other energy outside them does not count against the split); with groups the shares are compared inside each group. A GPU program's share is the dynamic energy of the function's kernels (`gpu.<domain>.dyn_self_j`, `validate.kind_shares`) summed over every GPU domain in the record, so no device name is assumed; a function with no kernel entry holds 0 |
-| `dyn_sum` | the functions' raw shares (not normalised) sum to at most `1 + validate.sum_slack` (threads must not add up to 323 percent) |
+| `dyn_sum` | the functions' raw shares (not normalised) sum to at most `1 + validate.sum_slack` (the shares of threads must not add up to more than 100 percent) |
 | `sleeper` | a sleeping function's share is at most `validate.sleeper_max_share` |
 | `static_wall` | a sleeper's share of the run's static energy is within `validate.static_wall_tol` of its share of the wall time |
 | `overhead` | on the `instrumented` basis only (`--basis probe --overhead-check`): `abs(ln((1 + measured) / (1 + predicted)))` is at most `validate.overhead_log_tol` (0.05, about ln 1.05: the earlier 5-point rule at small overheads, within 5 % of the prediction at large ones), on the medians of `measurement.project.overhead.runs` interleaved plain and probed runs; the criterion is `UNINFORMATIVE` when the report flags `OVERHEAD_UNINFORMATIVE` (the bootstrap interval of the log ratio is wider than the tolerance); the criterion names the measured basis (`overhead.metric`) and the clock of the prediction (`overhead.predicted_clock`). The sampled basis does not run probes and skips it |
@@ -70,7 +70,7 @@ Each criterion ends as one of:
 |---|---|
 | `PASS` | within tolerance |
 | `FAIL` | outside tolerance, or the program or `codegreen project` failed, or (criterion `truth`) a run of a thread program wrote no CPU time for a function of positive nominal truth. Makes the command exit 1 |
-| `UNINFORMATIVE` | the criterion cannot decide. `energy_shares`: the energy truth equals the CPU-time truth within `validate.energy.tolerance + validate.energy.noise`; applies only when the measured share is within `validate.energy.tolerance` of that truth (a share outside it is `FAIL`); matching it proves nothing about energy, only about CPU time. `shares` on the sampled basis: `validate.shares_z` (3) times the binomial standard deviation at the truth, `sqrt(t (1 - t) / n)` over the `n` samples behind the share (reported as `sd`), exceeds `max_abs_err`, whatever the share: too few samples (an untimed py-spy run) can neither confirm nor refute it. `overhead`: see above. Reported, never counted as a pass |
+| `UNINFORMATIVE` | the criterion cannot decide. `energy_shares`: the energy truth equals the CPU-time truth within `validate.energy.tolerance` plus the noise term (`noise_k x s(1-s) x sqrt(sum cv^2)`, see `energy_shares`); applies only when the measured share is within `validate.energy.tolerance` of that truth (a share outside it is `FAIL`); matching it proves nothing about energy, only about CPU time. `shares` on the sampled basis: `validate.shares_z` (3) times the binomial standard deviation at the truth, `sqrt(t (1 - t) / n)` over the `n` samples behind the share (reported as `sd`), exceeds `max_abs_err`, whatever the share: too few samples (an untimed py-spy run) can neither confirm nor refute it. `overhead`: see above. Reported, never counted as a pass |
 | `UNAVAILABLE` | a needed report field, tool or GPU is missing; the reason names it (for example `report field sampled_self_share is missing`, `javac not found on PATH`, `no GPU`). A `codegreen project` failure whose `failure.code` is in `validate.unavailable_codes` (`NEMB_UNAVAILABLE`, `LAUNCHER_UNAVAILABLE`, `SAMPLER_UNAVAILABLE`, `TOOLCHAIN_MISSING`) is `UNAVAILABLE`; any other project failure is `FAIL` |
 
 A report field the attribution has not produced yet is `UNAVAILABLE`, not a crash and not a pass.
@@ -98,7 +98,8 @@ A new program needs a directory under `codegreen/validation/programs/` and one `
 ## Paper experiments
 
 The overhead, accuracy (against `perf`), scalability, cross-language and linearity experiments of the CodeGreen paper
-remain available as `python -m benchmark.validation.experiments --experiment overhead` (and `accuracy`, `scalability`,
-`crosslang`, `linearity`; default `validity`). Their pass thresholds are `validate.experiments.*`.
+remain available as `python -m benchmark.validation.experiments --out FILE --experiment overhead` (and `accuracy`, `scalability`,
+`crosslang`, `linearity`; default `validity`). The module needs a source checkout (it reads the Benchmarks Game sources
+under `benchmark/`), and `--out` (the JSON file for the criteria and raw records) is required. Their pass thresholds are `validate.experiments.*`.
 
 `-o FILE` also keeps each program's and basis's `project.json`, stdout, stderr, exit code and truth under `<dir of FILE>/runs/<program>/<basis>/` (a temporary directory without `-o`) and lists the paths in `programs.<name>.artifacts`.

@@ -40,6 +40,8 @@ which lets invalid numbers pass silently, so keep the default in CI.
 
 ## Energy budget gate
 
+`sums.py` and `bench.py` in the examples below stand for your own workload.
+
 ```bash
 codegreen run --repeat 10 --warmup 1 --sensors rapl --budget 60 -- python3 sums.py
 ```
@@ -57,14 +59,14 @@ esac
 ```
 
 `--sensors rapl` keeps GPU energy out of a CPU workload's total; omit it (or
-list `rapl nvidia`) when the GPU is part of the workload. Set the budget from
+list `-s rapl -s nvidia`) when the GPU is part of the workload. Set the budget from
 several runs on the same runner: look at `energy_j.mean`,
 `energy_j.cv_percent_across_runs` and the 95 % interval in the JSON.
 
 ## Regression check against the base branch
 
 Measure the base and the head on the same runner in the same job, then
-compare the means. This script fails only when the head is more than the
+compare the means. Save this script as `compare_energy.py` in the repository root. It fails only when the head is more than the
 given percentage above the base and the two 95 % intervals do not overlap:
 
 ```python
@@ -102,7 +104,7 @@ base 59.08 J (+/-0.61), head 60.27 J (+/-1.93), change +2.0%
 ## Per-function budgets
 
 `codegreen measure -g fine --json` reports each function's exclusive energy.
-A budget file maps function names to joules:
+A budget file maps function names to joules. Save this script as `check_functions.py` in the repository root:
 
 ```python
 # check_functions.py REPORT.json BUDGETS.json
@@ -111,23 +113,25 @@ import json, sys
 report, budgets = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 if report["validity"]["status"] != "valid":
     sys.exit(f"invalid measurement: {report['validity']['reasons']}")
-over = {f: report["per_function_energy"][f]["exclusive_j"] for f, limit in budgets.items()
-        if report["per_function_energy"][f]["exclusive_j"] > limit}
+funcs = report["per_function_energy"]
+missing = [f for f in budgets if f not in funcs]
+if missing:
+    sys.exit(f"functions not in the report: {missing}")
+over = {f: funcs[f]["exclusive_j"] for f, limit in budgets.items() if funcs[f]["exclusive_j"] > limit}
 for f, j in over.items():
     print(f"{f}: {j:.2f} J exclusive > budget {budgets[f]} J")
 sys.exit(1 if over else 0)
 ```
 
 ```console
-$ codegreen measure python sums.py -g fine --sensors rapl --json > report.json
 $ echo '{"square_sum": 30.0, "cube_sum": 25.0}' > budgets.json
-$ python3 check_functions.py report.json budgets.json
+$ codegreen measure python sums.py -g fine --sensors rapl --json > report.json && python3 check_functions.py report.json budgets.json
 square_sum: 35.82 J exclusive > budget 30.0 J
 ```
 
 Only budget functions whose `quality` is `measured` (or at least
-`aggregate_only`); `measure` exits 3 on an invalid run, so check its exit
-code before running the script. For multi-file projects use
+`aggregate_only`). `measure` exits 3 on an invalid run, so the `&&` stops
+the check. For multi-file projects use
 `codegreen project --json` and its `exclusive_energy_j` field.
 
 ## GitHub Actions

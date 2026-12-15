@@ -34,7 +34,8 @@ The temporary copy is removed at the end; `--workdir` and `--no-cleanup` keep it
 of the project, built once, beside `--workdir` when given) and a probe run, in ABBA order (plain first in even pairs, probed
 first in odd ones, so a linear drift cancels; the first probed run is the probe pass), and compares the medians of the probe pass's measured overhead and of the
 overhead predicted from the probe counts and the runtimes' calibrated per-call cost (`OVERHEAD_HIGH`,
-`OVERHEAD_MISPREDICTED`, `OVERHEAD_UNMEASURED`). The report carries `log_ratio` = `ln((1 + measured) / (1 + predicted))` and its
+`OVERHEAD_MISPREDICTED`, `OVERHEAD_UNMEASURED`). `OVERHEAD_HIGH` flags a predicted overhead above
+`measurement.project.overhead.max_overhead_pct` (10 percent). The report carries `log_ratio` = `ln((1 + measured) / (1 + predicted))` and its
 bootstrap interval `log_ratio_ci` (resamples of the pairs, `measurement.project.overhead.seed` and `.bootstrap`);
 `OVERHEAD_MISPREDICTED` flags `abs(log_ratio)` above `validate.overhead_log_tol` and `OVERHEAD_UNINFORMATIVE` an interval whose half-width exceeds it. The measured overhead is the workload CPU time of the probe pass less the
 sampler threads' and startup calibration's own CPU time over the plain run's (or the harness score ratio for a pinned JMH
@@ -99,22 +100,54 @@ Top-level fields:
 |---|---|
 | `success`, `error`, `failure` | `success` is `false` when the merged validity is invalid: `error` is `invalid_measurement: CODE[,CODE]` and `failure` is `{code, reasons}` (`code` is `SOURCE_NOT_EXERCISED` when it is among the reasons, else the first) |
 | `project`, `language`, `source_files`, `instrumented_files`, `total_points` | What was analysed and instrumented |
-| `skipped_functions` | Functions that are not instrumented (async functions, generators, coroutines, C++ `constexpr`/`consteval`, some C functions) |
+| `schema_version`, `basis` | The schema version (`"2"`) and the `--basis` value (`sampled`, `probe` or `auto`) |
+| `skipped_functions`, `skipped_files` | Functions that the probe pass cannot instrument (async functions, generators, coroutines, C++ `constexpr`/`consteval`, some C functions), and source files that failed analysis, each with a `reason` |
 | `sync_device` | The `--sync-device` value |
+| `total_energy_j`, `window_energy_j` | Means over the runs. `total_energy_j` is the whole process of the sampled run, with start-up, class loading, JIT and teardown. `window_energy_j` is the attributed energy (`attributed_energy_j`) |
+| `energy_note` | A fixed text that says what `total_energy_j`, `attributed_energy_j` and `attribution_pct` cover |
+| `overhead` | The last run's overhead check (`null` without `--overhead-check`) |
 | `attribution_pct`, `attribution_warning` | Last run: the project functions' summed primary self energy as a percentage of the run's energy in `energy_unit`. Below `--min-attribution-pct` (default 25) the warning `LOW_ATTRIBUTION` says the per-function shares cover only part of the run |
 | `validity` | Every run's verdict merged, each text prefixed `run N:` |
-| `runs` | One entry per repetition: `run_idx`, `total_energy_j`, `wall_time_s`, `avg_power_w`, `attributed_energy_j` (= `exclusive_energy_j`), `energy_unit`, `attribution_pct`, `attribution_warning`, `functions`, `attribution`, `overhead`, `probe_run`, `launcher`, `total_checkpoints`, `sampler`, `validity`, `resolution_ns` |
+| `runs` | One entry per repetition: `run_idx`, `total_energy_j`, `window_energy_j`, `wall_time_s`, `avg_power_w`, `attributed_energy_j` (= `exclusive_energy_j`), `energy_unit`, `attribution_pct`, `attribution_warning`, `sensors`, `domains_split` (per-domain `dynamic_j` and `static_j`, `null` without a usable idle calibration), `functions`, `attribution`, `overhead`, `probe_run`, `launcher`, `total_checkpoints`, `sampler`, `validity`, `resolution_ns` |
 | `hotspots` | The last run's functions ranked by exclusive share, each with `rank`, `function` and the fields below |
 | `meta` | Run facts, `copy`, `copy_kept` and `path_rewrites` |
 
 Every failure under `--json` is a document of its own on stdout, `{"success": false, "error": "...", "failure": {"code":
-"..."}}`, and exit status 1. Codes: `PROJECT_NOT_FOUND`, `INVALID_ARGUMENT`, `LAUNCHER_UNAVAILABLE`, `NEMB_UNAVAILABLE`,
-`COPY_FAILED`, `NO_SOURCE_FILES`, `NO_INSTRUMENTABLE_CODE`, `BUILD_FAILED`, `BUILD_TIMEOUT`, `TOOLCHAIN_MISSING` (build exit
-127), `SAMPLER_UNAVAILABLE`, `SAMPLED_RUN_FAILED`, `PLAIN_RUN_FAILED`, `NO_PROBED_FUNCTIONS`, `PROBE_RUN_FAILED`,
-`CHECKPOINT_CAP_PREDICTED`, `NO_CHECKPOINTS`, `SYNC_DEVICE_UNUSED`, `WRITE_OUTSIDE_COPY`. An invalid measurement exits 3
-with the full report and the failure codes of its validity (for example `SOURCE_NOT_EXERCISED`: no function of the copy
-appears in any sampled stack or probe record, so the workload ran code outside it, such as an installed copy of the
-project).
+"..."}}`, and exit status 1. The codes:
+
+| Code | Meaning |
+|---|---|
+| `PROJECT_NOT_FOUND` | The project directory does not exist |
+| `INVALID_ARGUMENT` | An option value or combination is invalid (for example an unknown `--basis`, no `--run-cmd`, a `--source-glob` outside the project, or `--select` without a probe pass) |
+| `LAUNCHER_UNAVAILABLE` | The chosen launcher is not available on this host |
+| `NEMB_UNAVAILABLE` | This install lacks the NEMB native library |
+| `COPY_FAILED` | The copy of the project could not be made |
+| `NO_SOURCE_FILES` | No source file matched `--source-glob` or the language patterns |
+| `NO_INSTRUMENTABLE_CODE` | The source files contain no instrumentable function |
+| `BUILD_FAILED` | The build command exited with an error |
+| `BUILD_TIMEOUT` | The build passed `measurement.project.build_timeout_s` |
+| `TOOLCHAIN_MISSING` | The build exited with status 127 (a build tool is not installed) |
+| `SAMPLER_UNAVAILABLE` | No stack sampler is available for the language |
+| `SAMPLED_RUN_FAILED` | The sampled pass failed |
+| `PLAIN_RUN_FAILED` | The plain run of the overhead check failed |
+| `NO_PROBED_FUNCTIONS` | The probe pass has no function to instrument (empty selection) |
+| `PROBE_RUN_FAILED` | The probe run failed |
+| `PROBE_OVERRUN` | The probe run took more than `measurement.project.cap.max_wall_factor` (10) times the sampled run and was stopped. Under `--basis auto` without `--overhead-check` this is the warning `PROBE_OVERRUN` instead, and every function keeps the sampled basis |
+| `CHECKPOINT_CAP_PREDICTED` | The probe run's checkpoint rate projected beyond `measurement.report.max_checkpoints` (2 million), so it was stopped |
+| `NO_CHECKPOINTS` | The probe run recorded no checkpoint |
+| `SYNC_DEVICE_UNUSED` | `--sync-device` was set but the workload never used the device |
+| `WRITE_OUTSIDE_COPY` | A probe-pass write resolved to a path outside the copy |
+
+An invalid measurement exits 3 with the full report and the codes of its validity. Two codes of the project report are
+specific to the sampled pass:
+
+| Code | Meaning |
+|---|---|
+| `SOURCE_NOT_EXERCISED` | No function of the copy appears in any sampled stack or probe record, so the workload ran code outside it, such as an installed copy of the project. The report is invalid. With only some files unexercised it is a warning |
+| `NO_ENERGY_BASIS` | The probe pass called project functions but no function has an energy basis, so the sampled run never sampled the project. The report is invalid |
+
+The warning `CAP_CHECK_UNAVAILABLE` says the probe runtime wrote no cap progress file, so the checkpoint-cap projection did
+not run (the Java and native runtimes do not write one yet).
 
 Per function:
 
@@ -124,13 +157,27 @@ Per function:
 | `exclusive_energy_j` | Energy in the function's own body; these partition the attributed energy |
 | `energy_pct`, `exclusive_pct` | Each function's shares are of the attributed energy of the run its primary basis measured: the project functions' summed self energy of the sampled run (sampled primary) or exclusive energy of the probe run (probe primary), so numerator and denominator come from one run. On one basis exclusive shares sum to 100 and a recursive function's inclusive share can exceed 100; under `--basis auto` the two bases' shares have different denominators and need not sum to 100. `energy_unit` says whether energies and shares are of dynamic (`dyn_j`, idle power calibrated) or raw (`raw_j`) energy |
 | `self_ratio` | `exclusive_energy_j / energy_j` |
-| `verdict` | Hotspot class: `wrapper`, `TYPE_2_INEFFICIENT`, `TYPE_1_DIRECT`, `TYPE_5_FREQUENCY`, `minor` ([`hotspot_taxonomy`](configuration-reference.md#hotspot-verdicts)), or `unmeasured` |
+| `verdict` | Hotspot class, checked in this order with thresholds from [`hotspot_taxonomy`](configuration-reference.md#hotspot-verdicts) (see below) |
 | `file`, `line` | Original source file and 1-based declaration line (`null` when the name is declared in more than one file) |
 | `signature` | Parameter types as written, where the language config sets `node_types.parameter_signature` (Java) |
 | `wall_time_s`, `avg_power_w` | Probe inclusive wall time and power (`null` without probe records) |
 | `calls`, `energy_per_call_uj` | Probe call count and microjoules per call. `null` (unknown, never 0) for a function the probe pass did not instrument or when there was no probe pass; `0` calls for an instrumented function that never ran |
 | `quality` | `measured`, `aggregate_only`, `below_resolution`, `gap_spanned` or `provider_lost` ([Per-function quality](cli-reference.md#per-function-quality)); `null` without calls |
-| `primary_basis`, `basis_reason`, `basis_disagreement`, `sampled_*`, `probe_*`, `static_self_j`, `wait_ns` | Both bases side by side ([Attribution Model](attribution-model.md#per-function-fields)) |
+| `primary_basis`, `basis_reason`, `basis_disagreement`, `sampled_*`, `probe_*`, `static_self_j`, `wait_ns` | Both bases side by side ([Attribution Model](attribution-model.md#probe-basis-long-running-functions), and [static energy](attribution-model.md#static-energy) for `static_self_j` and `wait_ns`) |
+
+Verdicts, in the order they are tested (the first match wins, thresholds are the defaults of `hotspot_taxonomy`):
+
+| `verdict` | Meaning | Default condition |
+|---|---|---|
+| `wrapper` | Passes work to its callees and does little itself | `self_ratio` below 0.2 and `energy_pct` at least 5 |
+| `TYPE_2_INEFFICIENT` | Costs far more energy per call than the median function | `exclusive_pct` at least 5 and energy per call above 3 times the median |
+| `TYPE_1_DIRECT` | Its own body holds much of the energy | `exclusive_pct` at least 10 |
+| `TYPE_5_FREQUENCY` | Called very often at a low cost per call | more than 100000 calls, `exclusive_pct` at least 3 and energy per call below 1.5 times the median |
+| `TYPE_1_DIRECT` (relaxed) | The same class, tested after `TYPE_5_FREQUENCY` | `exclusive_pct` at least 3 |
+| `minor` | None of the above | |
+| `unmeasured` | No energy on the chosen basis (see below) | |
+
+`TYPE_2_INEFFICIENT` and `TYPE_5_FREQUENCY` need call counts from a probe pass, so they cannot match without one.
 
 A function with `primary_basis` `null` has no energy on the chosen basis (no record, or under `--basis probe` a record
 without thread CPU time or without idle power in a dynamic report, `basis_reason` `no_thread_cpu` or `no_probe_idle`): its

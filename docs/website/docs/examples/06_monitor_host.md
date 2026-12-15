@@ -37,8 +37,7 @@ codegreen monitor -d 3 -i 250 -o energy.jsonl --quiet --json
 
 ## Output
 
-From a run on an AMD EPYC host with an NVIDIA GPU (default sensors, so the
-GPU is in the total); energy depends on the host:
+Sample output on the reference host (energy depends on the host):
 
 ```text
 OK: monitor_host; duration_s=3.00; total_joules=251.925; samples=11; jsonl_samples=11

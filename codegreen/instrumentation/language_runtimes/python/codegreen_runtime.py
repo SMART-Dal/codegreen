@@ -5,6 +5,7 @@ Designed for minimal overhead and high accuracy energy measurements using the NE
 """
 
 import bisect
+import math
 import time
 import threading
 import json
@@ -212,6 +213,11 @@ def _config_path() -> Path:
     if os.environ.get("CODEGREEN_CONFIG"):
         return Path(os.environ["CODEGREEN_CONFIG"])
     return _user_config_path() if _user_config_path().exists() else _package_file("config.json")
+
+
+def nearest_rank(sorted_values: List[float], q: float) -> float:
+    """The q-quantile of sorted values by nearest rank (0.0 when empty), so a higher q never gives a lower value."""
+    return sorted_values[max(0, math.ceil(q * len(sorted_values)) - 1)] if sorted_values else 0.0
 
 
 def _user_config_path() -> Path:
@@ -3125,9 +3131,7 @@ class Monitor:
             items.append((self._overflow_key, overflow))
         for name, b in items:
             durs = sorted(b["_durations_ms"])
-            n = len(durs)
-            p50 = durs[n // 2] if n else 0.0
-            p95 = durs[int(0.95 * (n - 1))] if n else 0.0
+            p50, p95 = nearest_rank(durs, 0.5), nearest_rank(durs, 0.95)
             per_label_out[name] = {
                 "count": b["count"],
                 "joules_total": round(b["joules_total"], 6),

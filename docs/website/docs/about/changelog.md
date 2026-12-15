@@ -2,6 +2,15 @@
 
 For the latest release notes, see [GitHub Releases](https://github.com/SMART-Dal/codegreen/releases).
 
+## Unreleased
+
+- `measure --export-plot` records its run in `measurement.nemb.probe_mode` `events`, so the plot is written under the default config. Before, an aggregate run measured, then warned that it wrote no plot.
+- `monitor` per-label latency percentiles use the nearest rank, so `latency_ms_p95` is never below `latency_ms_p50` (with two requests p95 was the shorter one).
+- `doctor` names the `auto` sensor selection instead of reporting `all`.
+- `project` prints the attributed energy in J and says when idle is not subtracted, instead of the unit name `raw_j`.
+- The `measure --help` example selects two sensors as `-s rapl -s nvidia`.
+- Documentation: the default sensor selection is `auto` throughout, `project` is described by its sampled default, the CLI and configuration references match `--help` and `config.json`, and the example outputs come from 0.6.1. The docs build is strict.
+
 ## v0.6.1 (Current)
 
 Fixes found while profiling hour-long Java benchmarks (JMH) with `codegreen project`. Report fields and schemas are unchanged.
@@ -52,7 +61,7 @@ BREAKING (no compatibility shims):
 - `nemb_abi_version()` is 5. One loader (`load_nemb_library`) serves the runtime and the CLI: package-relative first (the source-tree `lib/` and `build/lib/` only when `pyproject.toml` sits next to the package), then `CODEGREEN_LIB_PATH` (a warning when a package-relative library shadows it), then the system paths. A library of another ABI or package version, or in a source tree one built from other sources than the ones next to the package (build id), fails from any path with `NEMB_VERSION_MISMATCH`. The Java JNI load path (`-Dcodegreen.lib.path`) is checked the same way through `-Dcodegreen.expected.abi` and `-Dcodegreen.expected.nemb`.
 - Per-provider validity: a failed provider no longer rejects the reading. Its domains are `null`, every marker's joules (and `provider_j`) exclude it, other providers interpolate their own markers, and the run carries the warning `PROVIDER_LOST` with the top-level `excluded_domains` (`sampler.providers[].lost`, `lost_ns`, `domains`; markers add `provider_clamped`; calls whose marker could not use a provider have quality `provider_lost`). `Session` tasks record `lost_domains` and `providers`, and their totals sum one provider set (a provider lost at any task boundary is left out of every task's share and of `totals.domains`, listed in `totals.lost_domains`), and `codegreen run` leaves a provider lost in any repetition out of every repetition (`runs.lost_domains`, `excluded_domains`), so all repetitions sum the same providers.
 - Gap tracking: `sampler.gap_threshold_ns`, `gaps_over_threshold`, `gap_hist` and `gap_indices` (`measurement.report.validity.gap_threshold_factor`, `gap_histogram_edges_factor`), judged per provider on its own valid readings against `gap_threshold_factor` x max(sampler interval, provider update interval). A function whose enter or exit marker interpolates across a gap has quality `gap_spanned`; a gap strictly inside its window is harmless. Several processes keep their `gap_indices` per process.
-- Concurrent measurements are detected through a per-session registry: an abstract-namespace unix socket on Linux (kernel-cleaned, per network namespace), `flock` files elsewhere (`measurement.nemb.session_registry_mechanism`, `session_registry_dir`, per-user fallback). Warnings: `CONCURRENT_MEASUREMENT`, `REGISTRY_PER_USER`, `REGISTRY_UNAVAILABLE`. A periodic rescan (`session_registry_poll_ms`) also finds sessions that start and end inside this one's window. Sessions of one run (`CODEGREEN_RUN_ID`, generated fresh at every CLI invocation, replacing an id exported by a harness, and passed to the processes it launches; the library only reads it or generates one in memory) and ancestors are not counted, a pid in another pid namespace is kept unchecked, records carry the pid start time to drop reused pids, and a forked child closes the inherited registration. `live_sessions()` lists them. The Java standalone poller does not register sessions yet (pending for the WS2 poller work), so its sampler block has `registry: null`.
+- Concurrent measurements are detected through a per-session registry: an abstract-namespace unix socket on Linux (kernel-cleaned, per network namespace), `flock` files elsewhere (`measurement.nemb.session_registry_mechanism`, `session_registry_dir`, per-user fallback). Warnings: `CONCURRENT_MEASUREMENT`, `REGISTRY_PER_USER`, `REGISTRY_UNAVAILABLE`. A periodic rescan (`session_registry_poll_ms`) also finds sessions that start and end inside this one's window. Sessions of one run (`CODEGREEN_RUN_ID`, generated fresh at every CLI invocation, replacing an id exported by a harness, and passed to the processes it launches; the library only reads it or generates one in memory) and ancestors are not counted, a pid in another pid namespace is kept unchecked, records carry the pid start time to drop reused pids, and a forked child closes the inherited registration. `live_sessions()` lists them. The Java standalone poller does not register sessions yet, so its sampler block has `registry: null`.
 - `measurement.nemb.coordinator.sampler_cpu` pins the sampler thread (`auto` avoids `CODEGREEN_WORKLOAD_CPUS`; `CODEGREEN_SAMPLER_CPU` overrides it for a run, `off` meaning no pin) and the thread that starts NEMB is narrowed to the workload's CPUs. Every thread of the process but the sampler's is narrowed to the workload's CPUs; at report time `Cpus_allowed_list` of each thread is read (`sampler.sampler_thread_check`). A CPU the process may not use degrades to an unpinned sampler with the warning `SAMPLER_SHARES_WORKLOAD_CPUS`, never a failed start; workload CPUs outside the allowed mask are `WORKLOAD_CPUS_OUTSIDE_MASK`. The CPU is reported as `sampler.sampler_cpu`.
 - The native config is parsed with vendored nlohmann/json (MIT) from nested keys, and `measurement.nemb.providers.<name>.enabled` is honoured. Removed because nothing used them: `measurement.nemb.accuracy.*`, `measurement.nemb.timing.*`, `measurement.nemb.coordinator.cross_validation`.
 - `nemb_gpu_processes_json` lists the processes using each GPU (NVML) as `{"devices": {...}, "errors": {...}}`.
@@ -95,7 +104,7 @@ BREAKING (no compatibility shims):
 ### Known limitations
 
 - 0.6.0 is validated on Linux. The macOS and Windows wheels build and import, but the launcher (`run`, `project`, `validate`) uses POSIX process groups and `sched_setaffinity`, so on Windows those commands do not run yet and on macOS `--cores` is unavailable; the `monitor` socket needs a Unix uid.
-- No macOS wheel for Python 3.11 in 0.6.0 (its CI test hangs; under investigation); on that platform pip builds from the source distribution.
+- No macOS wheel for Python 3.11 in 0.6.0 or 0.6.1 (the wheel test hangs on that interpreter); on that platform pip builds from the source distribution.
 
 ## v0.5.0
 
@@ -406,7 +415,7 @@ Test coverage: 52 audit-battery checks (45 v0.4.7 + 7 new local-field checks, al
 ### Documentation
 - Updated README, Quickstart, Examples → Python, and API → Python pages with verified code samples for every form. See [Quickstart](../getting-started/quickstart.md) → [Python examples](../examples/python.md) → [Python API](../api/python.md).
 
-## v0.3.16 (previous)
+## v0.3.16
 
 ### NVML Runtime Loading
 - NVML loaded via dlopen/LoadLibrary instead of link-time dependency (fixes `libnvidia-ml.so.1: cannot open shared object file`)

@@ -1,8 +1,7 @@
 # Attribution Model
 
-How CodeGreen splits a run's measured energy over functions. Everything on this page is computed by
-`codegreen.analysis.attribution` from raw readings; no raw reading is smoothed or dropped, and every correction is a field
-next to the raw value.
+How CodeGreen splits a run's measured energy over functions. Everything on this page is computed from raw readings.
+No raw reading is smoothed or dropped, and every correction is a field next to the raw value.
 
 ## Dynamic and static energy
 
@@ -23,7 +22,10 @@ energy = sum(self energy of methods) + sum(runtime threads) + unattributed
 Idle power is never assumed. Without a usable calibration (missing, stale, other host, other governor, other sampler
 configuration, unquiet or drifting host) the dynamic and static fields are `null` and shares are taken over the raw energy.
 `DYNAMIC_BELOW_NOISE` marks a run whose dynamic energy is within `calibration.noise_k * sqrt(s2 * (T + T^2/T_cal))` of zero
-(see [`calibrate`](cli-reference.md#calibrate)).
+(see [`calibrate`](cli-reference.md#calibrate)). This is the uncertainty of `E - P_idle * T` scaled by `calibration.noise_k`
+(3). `s2` is the variance rate of the host's idle power in W^2 s, measured during `calibrate idle`. `T` is the run's wall
+time and `T_cal` the time span of the calibration blocks. The first term, `s2 * T`, is the idle power's own fluctuation over
+the run. The second, `s2 * T^2/T_cal`, is the error of the calibrated idle mean.
 
 ## Sampled basis (default)
 
@@ -51,15 +53,15 @@ split equally per sample, that is, equal energy per CPU nanosecond across thread
 Host note: on package-level RAPL, waking any core costs a near-fixed power, so the energy per CPU nanosecond varies with the
 thread mix. Attribution is per interval by CPU share, and a thread running alone carries the package-awake cost.
 
-## Probe basis (coarse functions)
+## Probe basis (long-running functions)
 
 An instrumented run records per frame, thread and process: calls, child calls, inclusive and exclusive wall and CPU time,
 and the window integrals `W_E = sum(dc * dE/dC)` and `W_T = sum(dc * dt/dC)` over the call windows (`dC` is process CPU, `dc`
 thread CPU, so each window's energy is scaled by `dc/dC <= 1`). The dynamic energy of a frame is `W_E - P_idle * W_T`,
 assuming the frame's CPU rate is uniform inside its call windows. Inclusive values accrue at the outermost activation of a
 name in a thread and include the energy of the wait phases inside the window, charged at the window's average ratio. This is
-stable only for calls that last many counter updates and are mostly on-CPU, so the probe basis is a refinement for coarse
-functions. A window in which the process CPU clock did not advance has no ratio (`cpu_unresolved_calls`).
+stable only for calls that last many counter updates and are mostly on-CPU, so the probe basis is a refinement for
+long-running functions. A window in which the process CPU clock did not advance has no ratio (`cpu_unresolved_calls`).
 
 `attribution.default_basis` (`--basis`) selects the primary basis: `sampled` (default) reports the sampled value for every
 function, `probe` the probe value for every function that has a probe record, and `auto` applies `attribution.basis_rule` per
@@ -83,10 +85,11 @@ thread CPU time: `no_thread_cpu`; no idle power in a dynamic report: `no_probe_i
 is not measurable on the probe basis, and its energy fields are `null`, never 0. `primary_basis` is also `null` when the chosen
 basis has no record for the function.
 
-Under `auto` the primaries of different functions come from two runs, so `exclusive_pct` and `energy_pct` divide by the sampled
-run's own dynamic total (its raw total while idle power is not calibrated): one run's value for every function. Under
-`sampled` and `probe` they divide by the project functions' summed primary self energy. Both are shares of dynamic energy when
-idle power is calibrated, else of raw energy; `energy_unit` (`dyn_j` or `raw_j`) in the run says which.
+Each function's `exclusive_pct` and `energy_pct` are shares of the run its primary basis measured, so numerator and denominator
+come from one run. Under `sampled` the denominator is the project functions' summed sampled self energy and under `probe` their
+summed probe exclusive energy. Under `auto` the two bases keep their own denominators: sampled-primary functions divide by the
+sampled total and probe-primary functions by the probe total, so the shares need not sum to 100 across both. Both are shares of
+dynamic energy when idle power is calibrated, else of raw energy. `energy_unit` (`dyn_j` or `raw_j`) in the run says which.
 
 Probe quality (`probe_quality`): `probe_dominated` when the probe cost exceeds `max_probe_fraction` of the exclusive wall time,
 `ratio_quantized` when the mean call window spans fewer than `min_ratio_ticks` steps of the process CPU clock (the per-activation

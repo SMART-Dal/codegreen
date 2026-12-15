@@ -70,32 +70,6 @@ plugins:
   - glightbox
   - search:
       lang: en
-  - mkdocstrings:
-      handlers:
-        python:
-          paths: [../../]
-          options:
-            docstring_style: google
-            show_source: true
-            show_root_heading: true
-            show_root_toc_entry: true
-            show_object_full_path: true
-            show_category_heading: true
-            show_if_no_docstring: false
-            show_signature_annotations: true
-            show_signature_return_annotations: true
-            separate_signature: true
-            line_length: 88
-            merge_init_into_class: true
-            show_bases: true
-            show_submodules: true
-            filters: ["!^_"]
-            members_order: source
-            docstring_options:
-              ignore_init_summary: true
-  # - mkdocs-gen-files:
-  #     scripts:
-  #       - gen_ref_pages.py
 
 markdown_extensions:
   - pymdownx.highlight:
@@ -123,17 +97,7 @@ markdown_extensions:
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
-  - pymdownx.arithmatex:
-      generic: true
-  - pymdownx.critic
   - pymdownx.details
-  - pymdownx.keys
-  - pymdownx.mark
-  - pymdownx.smartsymbols
-  - pymdownx.superfences
-  - pymdownx.tasklist:
-      custom_checkbox: true
-  - pymdownx.tilde
   - admonition
   - attr_list
   - def_list
@@ -147,7 +111,7 @@ nav:
   - Demo: demo.md
   - Getting Started:
     - Installation: getting-started/installation.md
-    - Quick Start: getting-started/quickstart.md
+    - Quickstart: getting-started/quickstart.md
     - Configuration: getting-started/configuration.md
   - User Guide:
     - Energy Measurement: user-guide/energy-measurement.md
@@ -177,7 +141,7 @@ nav:
     - 05 GPT-2 staged inference: examples/05_gpt2_staged.md
     - 06 Monitor host: examples/06_monitor_host.md
     - 07 Monitor PID: examples/07_monitor_pid.md
-    - 08 Monitor socket (Flask): examples/08_monitor_socket.md
+    - 08 Monitor socket (in-process): examples/08_monitor_socket.md
     - 09 Project hotspots (Python): examples/09_project_hotspots_python.md
     - 10 CodeGreen vs perf: examples/10_codegreen_vs_perf.md
     - 11 Monitor socket (standalone): examples/11_monitor_socket_standalone.md
@@ -197,7 +161,6 @@ nav:
 
 extra:
   # Auto-replaced by .github/workflows/docs.yml from pyproject.toml at build time.
-  version_label: v0.6.1
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/SMART-Dal/codegreen

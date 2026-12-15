@@ -728,6 +728,14 @@ class TestMonitorAPI:
         assert path.exists()
         assert (tmp_path / "energy.jsonl.1").exists()
 
+    def test_latency_percentiles_use_nearest_rank_and_never_invert(self) -> None:
+        from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import nearest_rank
+        assert nearest_rank([], 0.95) == 0.0 and nearest_rank([96.385, 96.994], 0.5) == 96.385
+        assert nearest_rank([96.385, 96.994], 0.95) == 96.994
+        for n in range(1, 50):
+            vals = list(range(n))
+            assert nearest_rank(vals, 0.5) <= nearest_rank(vals, 0.95) == vals[-(-95 * n // 100) - 1]
+
     def test_output_file_open_failure_is_runtime_error(self, tmp_path: Path) -> None:
         """No silent fallback: bad output path -> RuntimeError, no leaked fp."""
         from codegreen import Monitor
@@ -4021,7 +4029,7 @@ class TestProbeAggregateReports:
         assert out["checkpoint_mode"] == "aggregate" and out["timeline"] == {"available": False, "reason": TIMELINE_NEEDS_EVENTS}
         assert "error" not in out and out["validity"] == v
 
-    def test_measure_cli_keeps_the_aggregate_functions_and_warns_that_the_plot_needs_events(self, tmp_path, monkeypatch):
+    def test_measure_cli_export_plot_records_events_and_warns_when_the_run_came_back_aggregate(self, tmp_path, monkeypatch):
         from typer.testing import CliRunner
         from codegreen.cli import cli, run_measure
         from codegreen.instrumentation.language_runtimes.python.codegreen_runtime import measurement_validity, _measurement_cfg
@@ -4032,7 +4040,10 @@ class TestProbeAggregateReports:
         monkeypatch.setattr(run_measure, "_run_energy_measurement", lambda *a, **k: fake)
         script = tmp_path / "w.py"
         script.write_text("def f():\n    return 1\n\n\nf()\n")
+        monkeypatch.delenv("CODEGREEN_CONFIG", raising=False)
         r = CliRunner().invoke(cli.app, ["measure", "python", str(script), "--json", "--export-plot", str(tmp_path / "p.pdf")])
+        events_cfg = os.environ.pop("CODEGREEN_CONFIG")
+        assert json.loads(Path(events_cfg).read_text())["measurement"]["nemb"]["probe_mode"] == "events"
         doc = json.loads(r.stdout)
         assert r.exit_code == 0 and "f" in doc["per_function_energy"] and doc["instrumentation_audit"]["fine_runtime_checkpoints"] == 2
         assert doc["instrumentation_audit"]["fallback_to_coarse"] is False and doc["timeline"]["available"] is False

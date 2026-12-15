@@ -15,20 +15,21 @@ Keys are written as dotted paths: `measurement.default_sensors` is
 
 | Key | Default | Description |
 |---|---|---|
-| `measurement.default_sensors` | `"all"` | Sensors measured when `--sensors` is not given: `"all"`, or a list of `sensor_providers` keys such as `["rapl"]` |
+| `measurement.default_sensors` | `"auto"` | Sensors measured when `--sensors` is not given: `"auto"`, `"all"`, or a list of `sensor_providers` keys such as `["rapl"]` |
 | `measurement.sensor_providers` | `rapl`: `[intel_rapl, amd_rapl]`, `amd_cpu`: `[amd_rapl]`, `nvidia`: `[nvidia_gpu]`, `amd_gpu`: `[amd_gpu]` | Sensor name (the `--sensors` choices) to NEMB provider alternatives |
 | `measurement.nemb.providers.<name>.enabled` | `true` | `false` removes provider `intel_rapl`, `amd_rapl`, `nvidia_gpu` or `amd_gpu` from every selection |
 | `measurement.nemb.providers.intel_rapl.superset_zone` | `.*(psys|platform).*` | Powercap zone that contains all others; when one matches, the total is that zone alone |
 | `measurement.nemb.providers.intel_rapl.disjoint_subzone` | `dram.*` | Sub-zones added to the top-level zones when no superset zone exists |
 
-With `"all"`, every provider that initializes is summed, GPUs included (the
-result then carries the warning `GPU_IN_TOTAL`). A list selects sensors
+`"auto"` measures every provider that initializes and counts a GPU in the
+total only when the run used it; `"all"` sums every provider, GPUs included
+(warning `GPU_IN_TOTAL`); see [sensor selection](energy-measurement.md#providers-and-sensors). A list selects sensors
 strictly: each sensor is satisfied by the first of its providers that
 initializes, and a sensor with no working provider makes the measurement
 invalid (`NEMB_INIT_FAILED`). The CLI and the Python runtime pass the
 selection to the native library as `CODEGREEN_PROVIDERS`
 (`intel_rapl|amd_rapl`, comma-separated per sensor). Disabling a provider
-while `default_sensors` is `"all"` is rejected; list the sensors to measure
+while `default_sensors` is `"auto"` or `"all"` is rejected; list the sensors to measure
 instead. `codegreen init` enables the providers that initialize on the host
 and writes their sensors to `default_sensors`.
 
@@ -151,6 +152,51 @@ counter).
 | `measurement.toolchain.c` / `.cpp` | `gcc` / `g++` | Compilers for instrumented C and C++ in `measure`; `CC` and `CXX` override them |
 | `measurement.toolchain.prefer_dirs` | `["/usr/bin"]` | Directories searched for the compiler before `PATH` |
 
+## Calibration
+
+Keys under `calibration`, read by `codegreen calibrate idle` and by the dynamic/static split of reports.
+
+| Key | Default | Description |
+|---|---|---|
+| `path` | `~/.codegreen/calibration.json` | File the calibration is written to |
+| `idle.duration_s` | 60 | Idle probe length per configuration |
+| `idle.max_host_busy_cpus` | 0.5 | Busiest the host may be during a probe (CPUs busy by `/proc/stat`), else the calibration is unquiet and unused (exit 3) |
+| `idle.max_age_h` | 24 | Age beyond which a calibration is `stale` |
+| `block_s` | 5 | Block length for the batch-means variance rate of the summed idle power |
+| `min_blocks` | 10 | Fewest blocks a probe needs, else it is refused |
+| `noise_k` | 3.0 | Sigma multiplier of the `DYNAMIC_BELOW_NOISE` bound and of the stationarity and consistency tests |
+| `configurations.<name>` | `run`, `project`, `project_java`, `sampled` | One probe each. `interval_source` is `run_path` or `coordinator`, `child_sampler` is `false`, `true` (a second process hosting a sampler) or `"java_poller"` (a JVM running the Java RAPL poller; skipped when `javac` or `java` is missing) |
+
+## Run paths, launcher and project
+
+Timeouts are in seconds, `null` means none.
+
+| Key | Default | Description |
+|---|---|---|
+| `measurement.measure.timeout_s` | 300 | Bound on the instrumented run of `measure` (`--timeout`) |
+| `measurement.measure.compile_timeout_s` | 120 | Bound on the C, C++ or Java compile of `measure` |
+| `measurement.run_path.timeout_s` | `null` | Bound on each measured run of `run` (`--timeout`) |
+| `measurement.run_path.unmeasured_timeout_s` | 300 | Bound on the validation and warmup runs of `run` |
+| `measurement.nemb.probe_mode` | `"aggregate"` | `aggregate` folds each thread's markers into per-frame sums. `events` keeps every marker for a timeline, and `measure --export-plot` records its run in `events` mode |
+| `measurement.launcher.grace_s` | 5 | Seconds between SIGTERM and SIGKILL when a workload is stopped |
+| `measurement.launcher.tail_lines` / `.tail_bytes` | 20 / 65536 | Output lines printed on failure, and bytes read back from a tail-only launch |
+| `measurement.launcher.poll_s` | 0.1 | Period of the per-thread affinity check (`AFFINITY_ESCAPED`) |
+| `measurement.launcher.kill_group_after_exit` | true | Stop background processes that outlive the workload |
+| `measurement.launcher.pin_command` | `["taskset", "-c", "{cores}"]` | Command prefix that `--cores` pins the workload with |
+| `measurement.launcher.pin_commands` | `taskset`: `[-c, --cpu-list]`, `numactl`: `[-C, --physcpubind]` | Self-pinning commands and the flags carrying their CPU list; one that pins to another mask than `--cores` is refused |
+| `measurement.launcher.shells` | `[sh, bash, dash, zsh]` | Commands whose `-c` string is also searched for a self-pin |
+| `measurement.project.build_timeout_s` | 600 | Bound on the project build |
+| `measurement.project.run_timeout_s` | `null` | Bound on each measured run |
+| `measurement.project.cooldown_s` | 30 | Pause between repeated runs |
+| `measurement.project.console_top_n` | 15 | Hotspot rows printed (the JSON lists every function) |
+| `measurement.project.copy.workdir_root` | `""` | Parent of the temporary copy (empty: the system temp directory) |
+| `measurement.project.copy.exclude` | `[".codegreen*"]` | Names never copied, besides the language's build outputs |
+| `measurement.project.copy.min_free_factor` | 1.5 | Free space required, as a multiple of the copied size |
+| `measurement.project.selection.cumulative_share` / `.min_self_share` | 0.9 / 0.01 | `--select sampled`: functions are instrumented in sampled order until their self shares reach the first, and those below the second never |
+| `measurement.project.cap.*` | `early_check_s` 5, `write_interval_s` 0.5, `max_wall_factor` 10 | Checkpoint-cap watcher: after `early_check_s` a run whose marker rate projects beyond the cap stops (`CHECKPOINT_CAP_PREDICTED`), the runtime writes its progress every `write_interval_s`, and a probe run past `max_wall_factor` x the sampled run's wall time stops (`PROBE_OVERRUN`) |
+| `measurement.project.overhead.max_overhead_pct` | 10.0 | `--overhead-check`: predicted overhead above this raises `OVERHEAD_HIGH` |
+| `measurement.project.overhead.harnesses.<name>` | `jmh`: `detect` regex, `append` `-rf json -rff {file}`, `parser` `jmh_json` | Fixed-time harnesses whose score replaces CPU time as the work metric: a regex on the run command, the arguments that add the result file, and the report parser |
+
 ## Hotspot verdicts
 
 `codegreen project` labels every function with the first verdict whose
@@ -191,7 +237,7 @@ interval, rotation, in-memory and label limits. See
 | `annotation.max_label_count` | 64 | Key-value labels allowed on one annotation |
 | `annotation.summary_top_labels` | 50 | Labels listed in the summary's `per_label` |
 | `annotation.listener_backlog` / `.recv_buf_bytes` | 16 / 65536 | Annotation socket listen backlog and receive buffer |
-| `exporters.otlp.*` | `endpoint` `http://localhost:4317`, `protocol` `grpc`, `timeout_s` 10, `queue_size` 10000, `batch_size` 128, `export_interval_ms` 1000, `tls.{ca_file,cert_file,key_file}` empty; `headers` (a dict, not in the bundled file) | OTLP exporter (`--exporter otlp`) |
+| `exporters.otlp.*` | `endpoint` `http://localhost:4317`, `protocol` `grpc`, `timeout_s` 10, `queue_size` 10000, `batch_size` 128, `export_interval_ms` 1000, `tls.{ca_file,cert_file,key_file}` empty; `headers` (a dict, empty) | OTLP exporter (`--exporter otlp`) |
 | `exporters.prometheus.*` | `listen_addr` `127.0.0.1`, `port` 9464, `endpoint_metrics` `/metrics`, `endpoint_health` `/healthz`, `auth_token` empty, `histogram_buckets_request_duration_seconds`, `redact_resource_attrs` `[]` | Prometheus exporter (`--exporter prometheus`) |
 
 An exporter runs only when named with `--exporter` (or `exporters=` in the
@@ -206,24 +252,25 @@ Keys under `attribution` (see [Attribution Model](attribution-model.md)) and `va
 |---|---|---|
 | `attribution.default_basis` | `sampled` | Primary basis of per-function energy: `sampled`, or `auto` (probe basis for functions passing `basis_rule`) |
 | `attribution.basis_rule.min_updates_per_call` / `.min_excl_segment_updates` / `.max_probe_fraction` / `.min_cpu_util` | 10 / 1 / 0.1 / 0.9 | Conditions for the probe basis to be primary |
+| `attribution.basis_rule.min_ratio_ticks` | 10 | A probe frame whose mean call window spans fewer process-CPU clock steps than this carries `probe_quality` `ratio_quantized` (a JVM ticks at 10 ms) |
 | `attribution.ci_blocks` / `.ci_level` | 10 / 0.95 | Batch-means confidence interval of sampled shares |
 | `attribution.max_outside_fraction` | 0.1 | Share of samples outside the energy series above which `SAMPLES_OUTSIDE_WINDOW` is flagged |
 | `attribution.runtime_thread_pattern` | regex | JVM and CodeGreen threads reported per thread name, never charged to methods |
 | `attribution.static.root_thread_only` | true | Per-function static energy only when every on-CPU sample came from the root thread |
 | `validate.max_abs_err` / `.sum_slack` / `.sleeper_max_share` / `.static_wall_tol` | 0.05 / 0.01 / 0.05 / 0.05 | Tolerances of the `shares`, `dyn_sum`, `sleeper` and `static_wall` checks |
-| `validate.overhead_log_tol` | 0.10 | `overhead` check: measured and predicted overhead agree when `abs(ln((1 + measured) / (1 + predicted))) <= overhead_log_tol`; also the largest half-width of the bootstrap interval of that ratio before `OVERHEAD_UNINFORMATIVE` |
+| `validate.overhead_log_tol` | 0.05 | `overhead` check: measured and predicted overhead agree when `abs(ln((1 + measured) / (1 + predicted))) <= overhead_log_tol`; also the largest half-width of the bootstrap interval of that ratio before `OVERHEAD_UNINFORMATIVE` |
 | `validate.shares_z` | 3 | `shares` check: `UNINFORMATIVE` when a share outside `max_abs_err` has `shares_z x sqrt(p (1 - p) / n)` above `max_abs_err` (`n` the samples behind it, `validate.bases.<basis>.count`) |
 | `validate.kind_shares.<kind>` | `{"gpu": ["gpu.*.dyn_self_j"]}` | Record fields of a program kind's share where the basis's do not apply; `*` sums over every key (every GPU domain present) |
-| `measurement.java_poller.interval_ms` | 10 | Interval of the injected Java runtime's RAPL poller and of the `calibrate idle` java_poller configuration. At 2 ms or less the poller kept an EPYC package out of deep C-states (about +48 W at idle); at 10 ms it costs about 2 W |
+| `measurement.java_poller.interval_ms` | 10 | Interval of the injected Java runtime's RAPL poller and of the `calibrate idle` java_poller configuration. Lower values raise idle power |
 | `measurement.project.overhead.runs` / `.seed` / `.bootstrap` | 5 / 0 / 1000 | `--overhead-check`: interleaved plain and probed pairs, the seed and the resamples of the bootstrap interval of `ln((1 + measured) / (1 + predicted))` of the medians |
-| `validate.energy.tolerance` / `.noise` / `.alone_runs` | 0.05 / 0.03 / 5 | Energy programs: tolerance, noise margin of the `UNINFORMATIVE` rule and `run` repetitions of each function alone |
+| `validate.energy.tolerance` / `.noise_k` / `.alone_runs` | 0.05 / 2.0 / 5 | Energy programs: tolerance, the multiplier of the noise margin `noise_k x share x (1 - share) x` the root of the summed squared relative spreads of the alone runs (it widens the `UNINFORMATIVE` rule), and `run` repetitions of each function alone |
 | `validate.repeat` / `.timeout_s` | 1 / 3600 | `project` repetitions per program and the bound on each subprocess and on each `project` run (a timeout is that program and basis's FAIL `project` criterion; the report is still written) |
-| `validate.bases.<basis>.{project_args,shares}` | sampled, instrumented | Extra `project` arguments and the report fields holding the basis's share (first present wins) |
+| `validate.bases.<basis>.{project_args,shares,count,skip}` | `sampled`, `instrumented` | Extra `project` arguments, the report fields holding the basis's share (first present wins), the report field counting the samples behind a share (`sampled_samples` on `sampled`) and the criteria not judged on that basis (`overhead` on `sampled`) |
 | `validate.fields.*` | dotted paths | Where the checks read the project report (functions, run static energy, function static key, overhead) |
 | `validate.kinds.<kind>` | lists of checks | Checks applied to a program kind |
 | `validate.programs.<name>` | see config.json | `language`, `kind`, `dir` (under `codegreen/validation/programs/`), `source_glob`, `build_cmd`, `run_cmd`, nominal `truth`, `alone` commands, `requires` |
 | `validate.gpu.detect_cmd` | `["nvidia-smi", "-L"]` | A program with `requires: gpu` is `UNAVAILABLE` unless this succeeds |
-| `validate.experiments.<name>` | see config.json | Pass thresholds of the paper experiments |
+| `validate.experiments.<name>` | see config.json | Thresholds of the validation experiments |
 
 ## Profiling metrics
 

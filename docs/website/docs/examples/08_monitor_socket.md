@@ -32,7 +32,7 @@ python examples/08_monitor_socket/main.py
 
 ## Output
 
-From a run on an AMD EPYC host (interval 150 ms):
+Sample output on the reference host (interval 150 ms):
 
 ```text
 {

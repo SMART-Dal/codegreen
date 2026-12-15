@@ -1,32 +1,36 @@
 # Demo
 
-A short terminal tour of CodeGreen 0.6.0. Every output below is from a real
-run on an AMD EPYC 9554P host with an NVIDIA RTX 5000 Ada GPU; long outputs
-are trimmed to their result lines.
+A short terminal tour of CodeGreen. Every output below is from a real run on
+the reference host (an AMD EPYC 9554P with an NVIDIA RTX 5000 Ada GPU). Long
+outputs are trimmed to their result lines. Steps 1 and 4 come from 0.6.1,
+steps 2 and 3 from 0.6.0, whose output format is the same.
 
 ## 1. Check the installation
 
 ```console
 $ codegreen --version
-CodeGreen version 0.6.0
+CodeGreen version 0.6.1
 $ codegreen doctor
 ...
-Sensor selection: all (every provider that initializes)
+Sensor selection: auto (every provider; a GPU counts in the total only when the run used it)
   - amd_gpu: did not initialize: initialize or self_test failed; the provider logged no reason
   - amd_rapl: did not initialize: amd_rapl: /dev/cpu/0/msr: Permission denied (needs the msr module,
 read access to the device and CAP_SYS_RAWIO)
   - arm_eas: did not initialize: initialize or self_test failed; the provider logged no reason
-   intel_rapl: initialized
-   nvidia_gpu: initialized
- NVIDIA GPU: NVIDIA RTX 5000 Ada Generation
- RAPL access: Can access 1 RAPL energy files
-
+  [ok] intel_rapl: initialized
+  [ok] nvidia_gpu: initialized
+[ok] NVIDIA GPU: NVIDIA RTX 5000 Ada Generation
+Counter access:
+  [ok] powercap intel-rapl: 2/2 energy_uj zones readable
+...
 Diagnosis Summary:
- No issues found! CodeGreen appears to be properly installed.
+[ok] No issues found! CodeGreen appears to be properly installed.
 ```
 
-`intel_rapl` is the Linux powercap RAPL interface, used on AMD CPUs too. On
-Linux, `sudo codegreen init-sensors` grants RAPL read access once.
+Providers that do not initialize are expected on a host without that
+hardware or permission: here `intel_rapl` (the Linux powercap interface,
+used on AMD CPUs too) and `nvidia_gpu` cover the CPU package and the GPU. On
+Linux, `sudo codegreen init-sensors` grants counter access once.
 
 ## 2. Measure any command
 
@@ -65,11 +69,11 @@ Validity: valid
 ```console
 $ codegreen project python . --run-cmd "python3 main.py" --sensors rapl
 ...
-  Rank  Function                              Excl%   Incl%   Self  Verdict    Calls    uJ/call
+Top hotspots by self energy:
+  Rank  Function                              Self%   Incl%   Self  Verdict    Basis    Calls
   ----------------------------------------------------------------------------------------------------
-  1     heavy                                 96.3%   96.3%  1.00 TYPE_2_INEFFICIENT        1 19834337.0
-  2     medium                                 3.7%    3.7%  1.00    minor        1   757954.0
-  3     light                                  0.0%    0.0%  1.00    minor        1     1762.0
+  1     heavy                                 94.3%   94.3%   1.00 TYPE_1_DIRECT  sampled        -
+  2     medium                                 5.7%    5.7%   1.00    minor  sampled        -
 Validity: valid
 ```
 
@@ -78,5 +82,5 @@ Validity: valid
 - The scripts: [Python deep dive](examples/python.md) (steps 2 and 3),
   [09 - Project hotspots (Python)](examples/09_project_hotspots_python.md)
   (step 4).
-- [Quick Start](getting-started/quickstart.md) and the
+- [Quickstart](getting-started/quickstart.md) and the
   [CLI reference](user-guide/cli-reference.md).

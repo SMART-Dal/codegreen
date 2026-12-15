@@ -24,7 +24,10 @@ runtime binds the rest through ctypes. ABI version: 5.
 | `int nemb_stop_session_v2(uint64_t id, double* energy_j, double* power_w, double* duration_s, char* json_buf, int json_size)` | Close a session: energy, average power, duration and the per-domain energy as JSON, in one locked operation |
 | `int nemb_stop_session(uint64_t id, double* energy_j, double* power_w)` | `nemb_stop_session_v2` without duration and domains |
 | `int nemb_get_domain_energy_json(char* buf, int size)` | Per-domain energy of the last stopped session |
+| `int nemb_get_provider_energy_json(char* buf, int size)` | Per-provider energy of the last stopped session as `{"<provider>": {"energy_j": <delta or null>, "domains": [...]}}`. `energy_j` is `null` when the provider failed at a boundary read |
 | `int nemb_get_time_series_json(char* buf, int size, uint64_t since_ns)` | Sampler readings after `since_ns` as a JSON array of `{t_ns, energy_j, power_w, domain_j, domain_w}` |
+| `const char* nemb_run_id(void)` | The run id of this process: `CODEGREEN_RUN_ID` when set, otherwise generated in memory. Empty before `nemb_initialize` |
+| `int nemb_sampler_tid(void)` | OS thread id of the sampler thread, or -1 without a meter. A caller that narrows the process's threads uses it to leave the sampler out |
 | `int nemb_set_measurement_interval_ms(int ms)` | Change the sampler period at run time |
 | `int nemb_set_buffer_size(int n)` | Change the ring-buffer capacity; shrinking keeps the newest readings and marks the buffer wrapped |
 

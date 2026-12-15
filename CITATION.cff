@@ -7,8 +7,8 @@ authors:
 - family-names: Sharma
   given-names: Tushar
 title: "CodeGreen: Towards Improving Precision and Portability in Software Energy Measurement"
-version: v0.6.0
-date-released: 2026-12-10
+version: v0.6.1
+date-released: 2026-12-15
 url: "https://smart-dal.github.io/codegreen/"
 doi: 10.5281/zenodo.18371772
 keywords:

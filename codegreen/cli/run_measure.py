@@ -66,12 +66,16 @@ def measure_energy(
     [bold]Examples:[/bold]
     - [cyan]codegreen measure python fibonacci.py[/cyan]
     - [cyan]codegreen measure python script.py --granularity fine[/cyan]
-    - [cyan]codegreen measure python script.py --sensors rapl nvidia[/cyan]
+    - [cyan]codegreen measure python script.py -s rapl -s nvidia[/cyan]
     - [cyan]codegreen measure python main.py --timeout 60 --output results.json[/cyan]
     - [cyan]codegreen measure python main.py --json[/cyan]
 
     [bold]Sensor Types:[/bold] rapl, nvidia, amd_gpu, amd_cpu
     """
+    if export_plot and load_config()["measurement"]["nemb"]["probe_mode"] != "events":
+        _use_events_config()  # a timeline needs every marker, so this run records them
+        if not json_output:
+            console.print("[yellow]--export-plot: this run is recorded in measurement.nemb.probe_mode events[/yellow]")
     clock, watch = report_clock(), GpuWatch(_NEMBBackend()._load() or None)
     pin = export_cores(cores) if cores else ""
 
@@ -315,6 +319,19 @@ def _print_measure_report(report: Dict[str, Any]) -> None:
 
 TIMELINE_NEEDS_EVENTS = ("the run was recorded in measurement.nemb.probe_mode aggregate, which keeps per-frame sums and no marker "
                          "list; a timeline needs measurement.nemb.probe_mode: events")
+
+def _use_events_config() -> None:
+    """Point CODEGREEN_CONFIG, read by this CLI, the measured runtime and the native library, at a copy of the active
+    config with measurement.nemb.probe_mode events for the rest of this process."""
+    import atexit
+    import tempfile
+    cfg = load_config()
+    cfg["measurement"]["nemb"]["probe_mode"] = "events"
+    fd, path = tempfile.mkstemp(prefix="codegreen_events_", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f)
+    atexit.register(os.unlink, path)
+    os.environ["CODEGREEN_CONFIG"] = path
 
 def _checkpoint_count(mr: Optional[Dict[str, Any]]) -> int:
     """Markers a measurement recorded: the stored list, or for an aggregate (probe) run the enter and exit of every call."""

@@ -2,12 +2,15 @@
 
 Run `codegreen project python` on a generated one-file program with three
 functions of different cost. Python needs no build step, so only
-`--run-cmd` is given. The script prints the instrumentation summary from
-the JSON report.
+`--run-cmd` is given. CodeGreen samples the run's stacks with
+[py-spy](https://github.com/benfred/py-spy) and reports each function's
+share of the energy. The script prints the instrumentation summary from the
+JSON report.
 
 ## Prerequisites
 
 - `pip install codegreen`
+- `py-spy` on `PATH` (`pip install py-spy`)
 
 ## Source
 
@@ -27,35 +30,38 @@ python examples/09_project_hotspots_python/main.py
 OK: project_hotspots_python; source_files=1; instrumented_files=1; checkpoints=6
 ```
 
-Six checkpoints: an enter and an exit for each of `light`, `medium` and
-`heavy`. To see the ranking, save `PROG` from the script as `main.py` in a
-directory and run:
+The script reports the instrumentation summary of its probe pass. To see
+the ranking, save `PROG` from the script as `main.py` in a directory and
+run:
 
 ```bash
 codegreen project python . --run-cmd "python3 main.py" --sensors rapl
 ```
 
+Sample output on the reference host (CodeGreen 0.6.1):
+
 ```text
-Phase 3: Measuring energy...
-    Energy: 34.31 J, Attributed: 20.59 J (60%), Functions: 3
-
 Results
-  Total energy: 34.31 J (avg over 1 runs)
-  Functions profiled: 3
+  Total energy: 26.72 J (avg over 1 runs); attributed: 25.78 J (idle not subtracted) (100.0%); basis sampled
 
-Top hotspots by exclusive energy:
-  Rank  Function                              Excl%   Incl%   Self  Verdict    Calls    uJ/call
+Top hotspots by self energy:
+  Rank  Function                              Self%   Incl%   Self  Verdict    Basis    Calls
   ----------------------------------------------------------------------------------------------------
-  1     heavy                                 96.3%   96.3%  1.00 TYPE_2_INEFFICIENT        1 19834337.0
-  2     medium                                 3.7%    3.7%  1.00    minor        1   757954.0
-  3     light                                  0.0%    0.0%  1.00    minor        1     1762.0
+  1     heavy                                 94.3%   94.3%   1.00 TYPE_1_DIRECT  sampled        -
+  2     medium                                 5.7%    5.7%   1.00    minor  sampled        -
 Validity: valid
+  WARNING IDLE_UNCALIBRATED: run 0: missing: no calibration at ~/.codegreen/calibration.json; run
+`codegreen calibrate idle` or `codegreen run --idle-probe`
+  WARNING STATIC_RUN_LEVEL_ONLY: run 0: per-function static energy not attributable: IDLE_UNCALIBRATED: no
+idle power
 ```
 
-With `--json` each entry of `hotspots` also carries `quality`. In a JSON run
-of the same program `heavy` (0.26 s) was `measured`, while `medium` (10 ms)
-and `light` (21 us) were `below_resolution`: their energy is reported but
-is too short to resolve against the 10 ms sampler.
+`heavy` holds almost all of the energy. `light` runs for microseconds, so
+no stack sample lands in it and it does not appear. `basis sampled` means
+the shares come from timed stack samples of the uninstrumented program, so
+`Calls` is `-`. Add `--basis probe` to count calls with an instrumented
+pass. Run `codegreen calibrate idle` once on a quiet host to split dynamic
+from static energy.
 
 See also: [Project Profiling](../user-guide/project-profiling.md),
 [CLI reference: `project`](../user-guide/cli-reference.md#project),

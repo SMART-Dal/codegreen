@@ -884,7 +884,7 @@ def project_energy(
             print(json.dumps(full, indent=2))
         else:
             console.print("\n[bold green]Results[/bold green]")
-            console.print(f"  Total energy: {avg_energy:.2f} J (avg over {len(all_runs)} runs); attributed: {last['attributed_energy_j']:.2f} {last['energy_unit']} ({last['attribution_pct']}%); basis {basis}")
+            console.print(f"  Total energy: {avg_energy:.2f} J (avg over {len(all_runs)} runs); attributed: {last['attributed_energy_j']:.2f} J{'' if last['energy_unit'] == 'dyn_j' else ' (idle not subtracted)'} ({last['attribution_pct']}%); basis {basis}")
             if last["attribution_warning"]:
                 console.print(f"  [yellow]WARNING {last['attribution_warning']['message']}[/yellow]")
             console.print("\n[bold]Top hotspots by self energy:[/bold]")

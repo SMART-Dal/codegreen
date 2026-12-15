@@ -1,8 +1,10 @@
 # Code Analysis
 
 `codegreen analyze` shows where CodeGreen would place checkpoints, without
-running the code. Use it to check what `measure -g fine` and `project`
-will instrument, or to inspect the instrumented source.
+running the code. Use it to check what `measure -g fine` and the optional
+probe pass of `project` (`--basis probe|auto`, `--overhead-check`) will
+instrument, or to inspect the instrumented source. The default `project`
+run instruments nothing.
 
 ```console
 $ codegreen analyze python sums.py --verbose

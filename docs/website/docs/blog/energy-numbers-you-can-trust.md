@@ -6,7 +6,7 @@ date: 2026-11-06
 
 # Your energy numbers may be wrong. CodeGreen 0.5.0 tells you when.
 
-*CodeGreen team, November 2026*
+*CodeGreen team, November 2026. Written for 0.5.0; since 0.6.0 the default sensor selection counts a GPU only when the run used it.*
 
 Here is a command that finishes in under two milliseconds, measured ten times:
 
@@ -209,7 +209,7 @@ with codegreen.Session("wordcount") as s:
 - **AMD CPUs expose no DRAM energy counter.** Memory energy is missing from AMD results.
 - **Threads share the package.** Concurrent threads inside instrumented functions are each charged the whole package energy (`OVERLAPPING_THREADS`), so exclusive energies can sum above the total.
 - **Platform coverage varies.** On Windows, RAPL energy needs Windows 11 on an Intel CPU, and AMD CPUs on Windows and Windows 10 expose no counter. Without a supported sensor, CodeGreen falls back to time only.
-- **The default total includes every sensor.** `measurement.default_sensors` is `"all"`, so a GPU joins the total and the result carries `GPU_IN_TOTAL`. Pass `--sensors rapl` for CPU-only numbers.
+- **In 0.5.0 the default total included every sensor.** `measurement.default_sensors` was `"all"`, so a GPU joined the total and the result carried `GPU_IN_TOTAL`. Since 0.6.0 the default `"auto"` counts a GPU only when the run used it. Pass `--sensors rapl` for CPU-only numbers.
 
 ## Upgrading from 0.4
 

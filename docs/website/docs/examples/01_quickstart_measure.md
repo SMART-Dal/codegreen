@@ -31,13 +31,14 @@ python examples/01_quickstart_measure/main.py
 OK: quickstart_measure; mean_energy_j=11.0099; mean_duration_s=0.1170
 ```
 
-Without `--sensors`, `run` sums every available provider. On this host a
-JSON run of the same command reported `domains` of `package-0` 8.99 J and
-`gpu0` 1.82 J (mean 10.81 J), with two entries in `validity.warnings`:
-`GPU_IN_TOTAL` (the total mixes CPU and GPU) and
-`COARSE_PROVIDER_RESOLUTION` (a 0.12 s run is shorter than ten updates of the
-GPU energy counter). The same command with `--sensors rapl` measures the CPU
-package only:
+Without `--sensors`, `run` measures every provider and counts a GPU in the
+total only when the run used it. On the reference host a JSON run of the
+same command (CodeGreen 0.6.1) reported `domains` of `package-0` 11.61 J and
+`gpu0` 2.44 J with a mean of 11.61 J: the GPU is reported but left out of
+the total, because no process of the run used it (warning `GPU_EXCLUDED`).
+`COARSE_PROVIDER_RESOLUTION` notes that a 0.12 s run is shorter than ten
+updates of the GPU energy counter. The same command with `--sensors rapl`
+measures the CPU package only:
 
 ```bash
 codegreen run --repeat 3 --warmup 0 --sensors rapl -- python3 -c "sum(i*i for i in range(2_000_000))"

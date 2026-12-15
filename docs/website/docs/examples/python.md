@@ -101,8 +101,7 @@ and 1.80 s, 88 and 178 samples) the trapezoidal integral was 67.86 J vs
 extension selects the format: `.html` (Plotly), `.png`, `.svg` or `.pdf`
 (matplotlib); any other extension writes HTML to the path with `.html` as
 its extension. Install the plotting
-libraries with `pip install plotly matplotlib` (or the `viz` extra when
-installing from source); without them, and without
+libraries with `pip install plotly matplotlib` (or the `codegreen[viz]` extra); without them, and without
 `record_time_series=True`, `export_plot` writes nothing.
 
 ```python

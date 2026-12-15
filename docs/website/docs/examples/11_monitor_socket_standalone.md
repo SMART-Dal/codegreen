@@ -32,7 +32,7 @@ The script:
 
 ## Output
 
-Last line from a run on an AMD EPYC host:
+Last line of sample output on the reference host:
 
 ```text
 OK: monitor_socket_standalone; labels=3; samples=8; annotation_starts=7; annotation_ends=7; total_j=101.963

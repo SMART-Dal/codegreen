@@ -1,5 +1,13 @@
 # CodeGreen
 
+CodeGreen is an open-source energy profiler. It reads the hardware energy counters of your CPU and GPU and attributes the energy to programs, functions and running services.
+
+```bash
+pip install codegreen
+sudo codegreen init-sensors    # Linux only, then log out and back in
+codegreen run --repeat 5 -- python3 my_script.py
+```
+
 [![PyPI](https://img.shields.io/pypi/v/codegreen)](https://pypi.org/project/codegreen/)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/codegreen?period=total&units=NONE&left_color=GREY&right_color=GREEN&left_text=downloads)](about/stats.md)
 [![GitHub stars](https://img.shields.io/github/stars/SMART-Dal/codegreen)](https://github.com/SMART-Dal/codegreen/stargazers)
@@ -129,13 +137,13 @@ CodeGreen measures the energy consumption of software from hardware energy count
 | Cross-validate against `perf` | [Energy Measurement](user-guide/energy-measurement.md) | [10 CodeGreen vs perf](examples/10_codegreen_vs_perf.md) |
 | Add a language or contribute | [Architecture](development/architecture.md) | [Contributing](development/contributing.md) |
 
-## What's new in 0.6.0
+## What's new
 
 - `codegreen project` attributes energy from timed stack samples of the uninstrumented program by default (the sampled basis), with per-function dynamic and static energy, confidence intervals and concentration metrics; `--basis probe` and `--basis auto` add instrumented call counts where the probe overhead allows. See [Attribution model](user-guide/attribution-model.md).
 - `codegreen validate` runs ground-truth Python, Java and GPU programs through both bases and reports PASS, FAIL, UNINFORMATIVE or UNAVAILABLE per criterion. See [Validation](user-guide/validation.md).
 - Idle calibration per measurement configuration (`codegreen calibrate idle`), GPU kernel attribution, project profiling in a copy of the project, `--overhead-check`, and NEMB ABI 5 with per-provider validity.
 
-Earlier releases are described in the [Changelog](about/changelog.md).
+See the [Changelog](about/changelog.md) for these and later releases, including the current 0.6.1.
 
 ## Supported Platforms
 
@@ -161,7 +169,7 @@ Earlier releases are described in the [Changelog](about/changelog.md).
 
 </div>
 
-PyPI wheels: Linux x86_64 (CPython 3.9-3.13), Linux aarch64, macOS arm64 and Windows x86_64 (CPython 3.10-3.13). Other platforms install from source.
+PyPI wheels exist for Linux (x86_64 and aarch64), macOS arm64 and Windows x86_64. The [installation page](getting-started/installation.md) lists the Python versions for each. Other platforms install from source.
 
 ## Citing CodeGreen
 

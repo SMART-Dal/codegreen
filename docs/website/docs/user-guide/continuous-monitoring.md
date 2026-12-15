@@ -15,8 +15,8 @@ servers) and for per-request attribution in a web application.
 ## What a sample measures
 
 Each sample is the change in cumulative energy since the previous sample,
-summed over the providers of `measurement.default_sensors` (default `"all"`:
-every provider that initializes, GPUs included). The reading is host-wide:
+summed over the providers of `measurement.default_sensors` (see
+[sensor selection](energy-measurement.md#providers-and-sensors)). The reading is host-wide:
 it contains every process on the machine, and two monitors on one host
 observe the same joules. To restrict the sum to CPU energy, set
 `measurement.default_sensors` to `["rapl"]` in your
@@ -333,10 +333,11 @@ ExecReload=/bin/kill -HUP $MAINPID
 
 ### Keeping the monitor running
 
-Closing a terminal sends SIGHUP, which the monitor treats as a reload, not
-a stop. With `--quiet` it keeps running after the terminal closes (at the
-reloaded interval). Without `--quiet`, the next live line fails on the
-closed terminal and the process exits without writing a summary record.
+!!! warning
+    Closing a terminal sends SIGHUP, which the monitor treats as a reload, not
+    a stop. With `--quiet` it keeps running after the terminal closes (at the
+    reloaded interval). Without `--quiet`, the next live line fails on the
+    closed terminal and the process exits without writing a summary record.
 
 | Mode | Survives terminal close | Survives reboot |
 |---|---|---|

@@ -29,13 +29,19 @@ with codegreen.Session("training-run") as s:
         train_model()
 ```
 
-A task can also be opened with `s.start_task(name)` / `s.stop_task(name)`,
+A task can also be opened with `s.start_task(name)` and `s.stop_task(name)`,
 or by decorating a function with `@codegreen.task()` (named after the
-function's qualified name unless a name is given; calling it outside an
+function's qualified name unless a name is given. Calling it outside an
 active session raises `RuntimeError`). Tasks nest; each thread keeps its own
 task stack. When the session stops, `stop()` returns the report as a dict and
 writes it to a file only if `output_file=` (or `session.output_dir`) is set;
 `s.tasks` holds the `TaskResult` objects.
+
+`start_task(name)` returns the integer id of the opened task (`-1` in a forked child
+or when no native library is loaded). `stop_task(expected_name=None)` closes the
+innermost task of the calling thread and returns its `TaskResult`, or `None` in a forked child
+or without a native library. With `expected_name`, a different innermost task raises
+`RuntimeError`.
 
 ### Constructor parameters
 
@@ -44,7 +50,7 @@ writes it to a file only if `output_file=` (or `session.output_dir`) is set;
 | `name` | `"default"` | Session name, written to `meta.session_name` |
 | `output_file` | none (`session.output_dir`) | Output path; a path ending in `.csv` selects CSV (one row per task, appended) |
 | `output_format` | `"auto"` | `"auto"` (from the extension, else JSON), `"json"`, `"csv"` or `"none"` (no file) |
-| `save_to_file` | `True` | `False` writes no file |
+| `save_to_file` | `None` | `None` writes a file only when `output_file=` or `session.output_dir` is set. `False` never writes. `True` without either raises `ValueError` |
 | `record_time_series` | `False` | Record the sampler's readings for every task |
 | `buffer_samples` | `None` | Override the native ring-buffer size (`measurement_buffer_size`, 100000 readings) |
 | `sample_interval_ms` | `None` | Override the sampler period for this process (`measurement_interval_ms`, 10 ms) |
@@ -52,20 +58,20 @@ writes it to a file only if `output_file=` (or `session.output_dir`) is set;
 
 ### Report
 
-Top-level keys: `meta`, `tasks`, `totals`, `sampler`, `validity`. A real
-report (one task, `default_sensors: ["rapl"]`, AMD EPYC 9554P), with `cwd`,
-`argv`, `codegreen_env` and most of `sampler` removed:
+Top-level keys: `meta`, `tasks`, `totals`, `sampler`, `validity`. A sample
+report (one task, `default_sensors: ["rapl"]`, AMD EPYC 9554P, CodeGreen 0.6.1), with `cwd`,
+`argv`, `codegreen_env` and most of `sampler` removed and the hostname replaced:
 
 ```json
 {
   "meta": {
-    "schema_version": "1",
-    "codegreen_version": "0.6.0",
+    "schema_version": "2",
+    "codegreen_version": "0.6.1",
     "run_id": "ae19c0a5b27c",
     "started_at": "2026-11-06T23:12:28.379344+00:00",
     "ended_at": "2026-11-06T23:12:28.744816+00:00",
     "duration_total_s": 0.365506,
-    "hostname": "asgard",
+    "hostname": "host1",
     "pid": 2886208,
     "platform": "linux",
     "python_version": "3.13.12",
@@ -166,6 +172,8 @@ same `meta` block.
 | `timeseries` | The samples inside the task window (`record_time_series=True`; `null` otherwise, `[]` for a task shorter than one sample). A parent's samples include its children's |
 | `noise` | Power variability of the task, from its time series |
 | `valid`, `invalid_reason` | `valid` is `false` when the task's energy is not a measurement: `provider_read_failed` (a boundary read failed) or `negative_energy`. Such tasks are excluded from `totals` and counted in `totals.invalid_tasks`; their energy is not reported as 0 J |
+| `lost_domains` | Domains of a provider that failed at this task's start or stop read. They carry no value in `domains`, never a 0 |
+| `providers` | Per provider: `{energy_j, domains}`, where `energy_j` is this task's delta and `null` when the provider was lost at a boundary |
 | `shared_boundary` | A start or stop read happened while another task was open. A provider with a boundary energy counter (NVIDIA) then answers from its last counter read plus its power integral, because a counter read would discard the open task's energy; that task's energy from it is integrated power |
 
 Domain energies are not disjoint: `package-0` includes `core`, while DRAM and
@@ -323,7 +331,10 @@ with codegreen.annotate_request("GET /search"):
 | `timeout_s` | `0.25` | Socket timeout for connect, send and receive |
 
 Entering raises (for example `FileNotFoundError`) when no monitor listens on
-the socket; wrap it if requests must not fail when the monitor is down. A
+the socket. It raises `RuntimeError` when the monitor rejects the start, with the
+monitor's message. That covers an empty `name` and more labels than
+`monitor.annotation.max_label_count`, which `Monitor.annotate_start` raises as `ValueError`
+when called in process. Wrap the context manager if requests must not fail when the monitor is down. A
 web-framework recipe is in [Example 08](../examples/08_monitor_socket.md).
 
 ## Runtime module (auto-instrumenter)

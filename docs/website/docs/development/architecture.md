@@ -1,7 +1,7 @@
 # Architecture
 
 CodeGreen has three layers: a Python CLI, a Tree-sitter instrumentation
-engine, and a C++ measurement backend (NEMB) that reads the hardware.
+engine, and a C++ measurement backend, NEMB (Native Energy Measurement Backend), that reads the hardware.
 
 ```
 codegreen CLI (Typer)            codegreen.Session / Monitor (Python API)

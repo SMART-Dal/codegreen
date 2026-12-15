@@ -873,7 +873,9 @@ def diagnose(
     if lib:
         selection = providers_env(None, _measurement_cfg())
         status = nemb.provider_status(selection)
-        console.print(f"Sensor selection: {selection or 'all (every provider that initializes)'}")
+        named = {"auto": "auto (every provider; a GPU counts in the total only when the run used it)",
+                 "all": "all (every provider that initializes)"}.get(_measurement_cfg()["default_sensors"])
+        console.print(f"Sensor selection: {selection or named}")
         note = {"unavailable": "did not initialize: {}", "counter_already_read": "not read again: {} reads its counter",
                 "not_tried": "not tried: an earlier alternative initialized"}
         for p in status["providers"]:

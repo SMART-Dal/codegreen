@@ -17,12 +17,12 @@ dependency is missing. `pytest tests/test_examples.py -q` runs all of them;
 
 !!! note "Sensor selection"
     The scripts use the default sensor selection
-    (`measurement.default_sensors`, `all`). On a host with a GPU the totals
-    then include GPU energy and the report carries the `GPU_IN_TOTAL`
-    warning. Pass `--sensors rapl` (CLI) or set `measurement.default_sensors`
-    to `["rapl"]` for CPU-only numbers. The outputs shown on these pages come
-    from an AMD EPYC 9554P host with an NVIDIA RTX 5000 Ada GPU; your numbers
-    will differ.
+    (`measurement.default_sensors`, `auto`). A GPU counts in the total only
+    when the run used it. Pass `--sensors rapl` (CLI) or set
+    `measurement.default_sensors` to `["rapl"]` for CPU-only numbers, or
+    `"all"` to sum every provider (the report then carries `GPU_IN_TOTAL`).
+    The outputs shown on these pages come from one reference host, an AMD EPYC
+    9554P with an NVIDIA RTX 5000 Ada GPU. Your numbers will differ.
 
 ## Index
 
