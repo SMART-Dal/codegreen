@@ -197,7 +197,7 @@ nav:
 
 extra:
   # Auto-replaced by .github/workflows/docs.yml from pyproject.toml at build time.
-  version_label: v0.6.0
+  version_label: v0.6.1
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/SMART-Dal/codegreen

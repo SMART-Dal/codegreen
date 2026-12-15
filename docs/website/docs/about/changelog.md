@@ -2,7 +2,18 @@
 
 For the latest release notes, see [GitHub Releases](https://github.com/SMART-Dal/codegreen/releases).
 
-## v0.6.0 (Current)
+## v0.6.1 (Current)
+
+Fixes found while profiling hour-long Java benchmarks (JMH) with `codegreen project`. Report fields and schemas are unchanged.
+
+- NEMB readers never delay the sampler. The sampler only try-locks the ring buffer, and a reading taken while a reader holds it waits in a pending list that readers include. A time-series drain copies only the readings after its cursor. Whole-buffer copies under the lock had stalled the sampler by up to 91 ms on a full ring (`SAMPLER_STARVED` on hour-long runs).
+- `BUFFER_WRAPPED` now means an unread reading was overwritten, so a drained session that outlives its ring loses nothing.
+- Resizing the ring buffer below its contents no longer reads a moved-from vector (a crash introduced by the change above, caught by the NEMB validation test).
+- Probe runs never wrap their ring buffer. `CODEGREEN_BUFFER_SIZE` sets a run's capacity, and the probe pass sizes it to every reading up to the run's stop.
+- The probe pass is bounded by wall time. A probe run past `max_wall_factor` times the sampled run's wall time is stopped. With `--basis auto` every function falls back to the sampled basis and the report warns `PROBE_OVERRUN`, otherwise the command fails. Java and native runtimes write no progress file, so their probe runs were unbounded before.
+- A single-quoted argument, such as a JMH regex, keeps a run command plain, so the Java sampler sees the JMH jar and loads its agent once. A probe call with no sampled project frame is `NO_ENERGY_BASIS`, never a valid report with zero attribution.
+
+## v0.6.0
 
 ### Attribution
 
