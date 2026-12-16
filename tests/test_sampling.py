@@ -142,6 +142,11 @@ def test_jfr_frames_and_timed_samples_are_rebased_onto_the_monotonic_clock(tmp_p
     ev = lambda t, name, frames: {"values": {"startTime": t, "sampledThread": {"osThreadId": 9, "javaName": name}, "stackTrace": {"frames": frames}}}
     leaf_first = [{"method": m("org.x.Busy", "f"), "lineNumber": 4}, {"method": m("libm.so", "sin"), "lineNumber": 0}, {"method": m("org.x.Busy", "main"), "lineNumber": 0}]
     assert [sampling.jfr_frame(f) for f in leaf_first] == ["org.x.Busy.f:4", "sin", "org.x.Busy.main:0"]
-    monkeypatch.setattr(sampling, "jfr_events", lambda *a: [ev("1970-01-01T00:00:02.500000000Z", "main", leaf_first), ev("1970-01-01T00:00:03Z", "C2 CompilerThread0", [])])
-    samples, roots = sampling.jfr_samples(tmp_path / "55.jfr", "jdk.ExecutionSample", "jfr", 10, 1e6, "main|DestroyJavaVM")
+    seen = []
+    monkeypatch.setattr(sampling, "jfr_events", lambda *a: seen.append(a[3]) or [ev("1970-01-01T00:00:02.500000000Z", "main", leaf_first), ev("1970-01-01T00:00:03Z", "C2 CompilerThread0", [])])
+    samples, roots = sampling.jfr_samples(tmp_path / "55.jfr", "jdk.ExecutionSample", "jfr", 10, 1e6, "main|DestroyJavaVM", 2048)
     assert samples[0] == (2_500_000_010, (55, 9), "main", ("org.x.Busy.main:0", "sin", "org.x.Busy.f:4"), 1e6) and roots == {(55, 9)} and samples[1][0] == 3_000_000_010
+    assert seen == [2048], "jfr print reads 5 frames per stack unless told the depth"
+    monkeypatch.undo()
+    monkeypatch.setattr(sampling.subprocess, "run", lambda argv, **k: seen.append(argv) or type("P", (), {"returncode": 0, "stdout": '{"recording": {"events": []}}'})())
+    assert sampling.jfr_events(tmp_path / "55.jfr", "jdk.ExecutionSample", "jfr", 2048) == [] and seen[-1][2:5] == ["--json", "--stack-depth", "2048"]

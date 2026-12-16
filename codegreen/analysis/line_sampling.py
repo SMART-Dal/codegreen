@@ -370,7 +370,7 @@ def _jfr_recording(out: Path, s: dict, ctx: dict) -> Recording:
     jfrs = sorted(out.glob("*.jfr"))
     if not jfrs:
         raise FileNotFoundError(f"{out}: no JFR recording (agent not loaded into the sampled JVM?)")
-    got = [jfr_samples(j, s["jfr_events"][ctx["pass"]], os.path.expanduser(s["jfr"]), ctx["offset_ns"], ctx["period_ns"], s["root_thread_re"]) for j in jfrs]
+    got = [jfr_samples(j, s["jfr_events"][ctx["pass"]], os.path.expanduser(s["jfr"]), ctx["offset_ns"], ctx["period_ns"], s["root_thread_re"], s["jfr_stack_depth"]) for j in jfrs]
     return Recording([x for smp, _ in got for x in smp], frozenset(r for _, roots in got for r in roots))
 
 

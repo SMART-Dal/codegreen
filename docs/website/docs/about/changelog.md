@@ -11,6 +11,7 @@ For the latest release notes, see [GitHub Releases](https://github.com/SMART-Dal
 - New per-language keys `api_skip_re`, `package_re`, `stack_root_re` and `attribution.calls` (`min_samples`, `limits`).
 - `codegreen callgraph REPORT --format json|dot|mermaid` renders the call graph of a saved report.
 - The attribution schema is version 3 (`$defs` `call_graph`, `library_calls`); the project schema stays 2.
+- Java timed samples are read with their full stacks (`languages.java.line_sampler.jfr_stack_depth`, 2048). `jfr print` keeps only the 5 innermost frames by default, so any deeper stack lost its outer frames: their total energy was undercounted and their callers were unknown (1062 of 2560 samples of the `java_calls` program). Self energy was not affected.
 - `codegreen validate` adds `python_calls` and `java_calls` with the criteria `call_edges`, `edge_shares` and `library_calls`.
 
 - `measure --export-plot` records its run in `measurement.nemb.probe_mode` `events`, so the plot is written under the default config. Before, an aggregate run measured, then warned that it wrote no plot.

@@ -297,6 +297,7 @@ Read by `codegreen.analysis` on profiled runs only, never on measured runs;
 | `languages.python.line_sampler.binary` / `.record` | `py-spy` / `record --format raw --full-filenames` | py-spy binary and its arguments before `--rate` |
 | `languages.python.line_sampler.interpreter_re` / `.alloc_*` | | Interpreter word of the workload command, and the tracemalloc allocation run |
 | `languages.java.line_sampler.async_profiler` | `""` | async-profiler release directory (empty: `$CODEGREEN_ASYNC_PROFILER`); `flags` are JVM options loaded with the agent, `file_replace` maps class separators |
+| `languages.java.line_sampler.jfr_stack_depth` | 2048 | Frames per stack trace read from the recording (`jfr print --stack-depth`); the tool's default of 5 cuts deeper stacks |
 
 ## GPU validation program
 

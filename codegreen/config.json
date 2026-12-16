@@ -266,7 +266,7 @@
         ".java"
       ],
       "line_sampler": {
-        "_comment": "codegreen.analysis.line_sampling and the Java event sampler (codegreen.analysis.sampling). Line samples: async-profiler JFR at rate_hz converted by jfrconv --lines; async_profiler: release directory (empty: $CODEGREEN_ASYNC_PROFILER); flags: JVM options loaded with the agent (DebugNonSafepoints gives accurate lines inside compiled code). frame_re matches one collapsed frame (groups file = the class, func, optional line; an optional JIT annotation is dropped; a shared object or C++ frame is native), file_replace turns '/' class separators into '.', library_re marks JDK classes. No irreducible_re is declared.",
+        "_comment": "codegreen.analysis.line_sampling and the Java event sampler (codegreen.analysis.sampling). Line samples: async-profiler JFR at rate_hz converted by jfrconv --lines; async_profiler: release directory (empty: $CODEGREEN_ASYNC_PROFILER); flags: JVM options loaded with the agent (DebugNonSafepoints gives accurate lines inside compiled code). frame_re matches one collapsed frame (groups file = the class, func, optional line; an optional JIT annotation is dropped; a shared object or C++ frame is native), file_replace turns '/' class separators into '.', library_re marks JDK classes. No irreducible_re is declared. jfr_stack_depth: frames per stack trace read from the recording (`jfr print --stack-depth`; the tool's default of 5 cut deeper stacks at their outermost frames, which undercounted the total energy of outer functions and hid their callers; async-profiler records up to 2048).",
         "async_profiler": "",
         "rate_hz": 1003,
         "flags": ["-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints"],
@@ -276,6 +276,7 @@
         "wall_pass": "wall",
         "wall_run": true,
         "jfr": "jfr",
+        "jfr_stack_depth": 2048,
         "pass_events": {"cpu": "cpu", "wall": "wall"},
         "pass_agent_options": {"wall": ["cstack=fp"]},
         "jfr_events": {"cpu": "jdk.ExecutionSample", "wall": "profiler.WallClockSample"},

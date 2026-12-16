@@ -233,9 +233,10 @@ def perf_script_to_collapsed(perf_data: Path, out: Path, perf: str) -> Path:
     return Path(out)
 
 
-def jfr_events(jfr: Path, event: str, tool: str = "jfr") -> list[dict]:
-    """The `event` records of a JFR file (`jfr print --json --events <event>`, the JDK's tool)."""
-    argv = [tool, "print", "--json", "--events", event, str(jfr)]
+def jfr_events(jfr: Path, event: str, tool: str, stack_depth: int) -> list[dict]:
+    """The `event` records of a JFR file (`jfr print --json --events <event>`, the JDK's tool) with stack traces of up to
+    `stack_depth` frames (the tool's own default, 5, cuts every deeper stack at its outermost frames)."""
+    argv = [tool, "print", "--json", "--stack-depth", str(int(stack_depth)), "--events", event, str(jfr)]
     try:
         p = subprocess.run(argv, capture_output=True, text=True)
     except FileNotFoundError as e:
@@ -253,14 +254,14 @@ def jfr_frame(f: dict) -> str:
     return m["name"] if not cls or ".so" in cls else f"{cls}.{m['name']}:{f.get('lineNumber') or 0}"
 
 
-def jfr_samples(jfr: Path, event: str, tool: str, offset_ns: int, period_ns: float, root_re: str) -> tuple[list[tuple], set]:
+def jfr_samples(jfr: Path, event: str, tool: str, offset_ns: int, period_ns: float, root_re: str, stack_depth: int) -> tuple[list[tuple], set]:
     """(timed samples [(t_ns, (pid, os_tid), thread_name, frames root first, period_ns)], root threads) of one <pid>.jfr:
     startTime (wall clock) is moved onto CLOCK_MONOTONIC by `offset_ns` (monotonic_minus_realtime_ns); the root thread is
     a thread whose name matches `root_re` (the JVM renames the `main` thread DestroyJavaVM when main() returns, and the
     recording keeps the last name)."""
     from codegreen.analysis.timeline import _wall_ns
     pid, out, roots, root = int(jfr.stem), [], set(), re.compile(root_re)
-    for ev in jfr_events(jfr, event, tool):
+    for ev in jfr_events(jfr, event, tool, stack_depth):
         v = ev["values"]
         th = v["sampledThread"] or {}
         key = (pid, th.get("osThreadId"))
