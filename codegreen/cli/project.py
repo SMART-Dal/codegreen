@@ -676,7 +676,7 @@ def project_energy(
                     entries.append((name, p.name, rel, p.metadata.get("decl_line")))
                     rec_file[name] = str(origin / rel)
                     checkpoint_id_to_file[p.id] = str(src_file)
-        index = sampled.FunctionIndex(entries, project_dir, lang_cfg["extensions"])
+        index = sampled.FunctionIndex(entries, project_dir, lang_cfg["extensions"], line_sampling.settings(language.value))
         if wanted and (unknown := wanted - set(rec_file)):
             fail("INVALID_ARGUMENT", f"--functions names unknown record(s): {sorted(unknown)[:5]}")
         base_env, iso_warn = isolation(proj_cfg, dict(os.environ))

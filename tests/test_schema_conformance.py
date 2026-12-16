@@ -132,7 +132,8 @@ def test_every_report_kind_validates_against_its_schema(fakes, monkeypatch, fake
     docs["project"] = cli_json("project", "python", str(fakes), "-r", "true", "-s", "w.py", "--json")
     docs["project_function"] = docs["project"]["runs"][0]["functions"]["spin"]
     r = at.sampled_energy(SERIES, [smp(1, "f"), smp(S + 1, "g")], idle_w=1.0, **KW)
-    docs["attribution"] = {**r, "functions": at.choose_basis(r, None, 10**5, {"min_updates_per_call": 10, "max_probe_fraction": 0.1, "min_cpu_util": 0.9, "min_excl_segment_updates": 1}, default_basis="sampled")}
+    docs["attribution"] = {**r, "functions": at.choose_basis(r, None, 10**5, {"min_updates_per_call": 10, "max_probe_fraction": 0.1, "min_cpu_util": 0.9, "min_excl_segment_updates": 1}, default_basis="sampled"),
+                          **{k: docs["project"]["runs"][0]["attribution"][k] for k in ("call_graph", "library_calls")}}
     docs["static"] = at.static_energy(wall([("a",)]), [(0, 1, "main", ("a",))], RUN5, 1, S, S)
     docs["cp_sum"] = CP_LINE
     docs["cp_meta"] = CP_META
@@ -164,7 +165,7 @@ def test_schemas_reject_the_violations_they_exist_to_catch(monkeypatch, tmp_path
 def test_schema_version_is_pinned_to_the_config_value(kind):
     s = schemas.load(kind)
     meta = s["properties"].get("meta") or {"properties": s["properties"]}
-    assert meta["properties"]["schema_version"]["const"] == "2" == cal.load_config()["report"]["schemas"][kind]
+    assert meta["properties"]["schema_version"]["const"] == ("3" if kind == "attribution" else "2") == cal.load_config()["report"]["schemas"][kind]
 
 
 def test_standalone_documents_carry_and_pin_their_schema_version_and_embedded_blocks_emit_it(fakes, fake_sampled):
@@ -172,13 +173,13 @@ def test_standalone_documents_carry_and_pin_their_schema_version_and_embedded_bl
     st = at.static_energy(wall([("a",)]), [(0, 1, "main", ("a",))], RUN5, 1, S, S)
     gpu = gpu_attribution.gpu_kernel_energy([(0, 0.0), (S, 30.0)], [(0, S // 2, ("main", "a"))], 1.0, max_outside_fraction=0.1)
     for kind, doc in (("attribution", r), ("static", st), ("gpu_attribution", gpu)):
-        conforms(kind, {**doc, "schema_version": "2"})
+        conforms(kind, {**doc, "schema_version": schemas.load(kind)["properties"]["schema_version"]["const"]})
         with pytest.raises(jsonschema.ValidationError):
             conforms(kind, {**doc, "schema_version": "1"})
     fake_sampled([[("w.py", "spin", 1)]])
     project = cli_json("project", "python", str(fakes), "-r", "true", "-s", "w.py", "--json")
     run = project["runs"][0]
-    assert run["attribution"]["schema_version"] == "2" and project["schema_version"] == "2"
+    assert run["attribution"]["schema_version"] == "3" and project["schema_version"] == "2"
     conforms("project_function", {**run["functions"]["spin"], "schema_version": "2"})
     unmeasured = {**run["functions"]["spin"], "energy_j": None, "energy_pct": None, "exclusive_energy_j": None, "exclusive_pct": None, "self_ratio": None, "primary_basis": None, "verdict": "unmeasured", "calls": None}
     conforms("project_function", unmeasured)

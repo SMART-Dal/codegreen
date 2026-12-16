@@ -342,7 +342,7 @@ def test_config_carries_the_attribution_block_and_one_schema_file_per_version_ke
     cfg = load_config()
     a = cfg["attribution"]
     assert a["default_basis"] in at.BASES and a["ci_blocks"] >= 2 and set(a["basis_rule"]) == set(RULE) and a["static"]["root_thread_only"] is True and 0 <= a["max_outside_fraction"] < 1
-    assert set(cfg["report"]["schemas"].values()) == {"2"}
+    assert set(cfg["report"]["schemas"].values()) == {"2", "3"} and cfg["report"]["schemas"]["attribution"] == "3"
     files = {f.name.removesuffix(".schema.json") for f in (ROOT / "codegreen" / "schemas").glob("*.schema.json")}
     assert files == set(cfg["report"]["schemas"]) == set(schemas.names()) >= {"run", "measure", "project", "timeseries", "calibration", "validate", "cp_sum"}
     r = run(SERIES, [smp(1, "a")], idle_w=1.0, runtime_thread_pattern=a["runtime_thread_pattern"])
@@ -530,3 +530,82 @@ def test_probe_quality_flags_windows_below_the_process_cpu_clock_ticks_as_ratio_
     assert at.probe_quality(p, COST, RULE, tick) == "ratio_quantized" and at.probe_quality(p, COST, RULE, tick // 10) is None and at.probe_quality(p, COST, RULE) is None
     assert at.probe_quality({**p, "gap_spanned_calls": 1}, COST, RULE, tick) == "ratio_quantized"
     assert at.probe_quality({**p, "excl_wall_ns": 10}, (1000.0, 0.0), RULE, tick) == "probe_dominated"
+
+
+def call_patterns(language):
+    import re
+    s = load_config()["languages"][language]["line_sampler"]
+    return [re.compile(s[k]) for k in ("api_skip_re", "stack_root_re", "package_re")]
+
+
+def test_contract_stack_joins_project_frames_across_library_frames_and_names_the_library_entry_of_the_leaf():
+    java = call_patterns("java")
+    stack = [(None, "java.lang.Thread:run"), ("main", "Truth:main"), (None, "java.util.ArrayList:forEach"), ("main", "Truth:lambda$main$0"),
+             ("leaf", "Truth:leaf"), (None, "jdk.internal.reflect.DirectMethodHandleAccessor:invoke"), (None, "java.util.Collections:shuffle"), (None, "java.util.Random:nextInt")]
+    assert at.contract_stack(stack, *java) == (("main", "leaf"), (("root", "main"), ("edge", "main", "leaf"), ("lib", "leaf", "java.util", "java.util.Collections:shuffle")))
+    lam = [("main", "Truth:main"), (None, "java.util.ArrayList:forEach"), ("main", "Truth:lambda$main$0")]
+    assert at.contract_stack(lam, *java) == (("main",), (("root", "main"), ("own", "main"))), "a leaf lambda resolved to its enclosing function is its own work, not the library's"
+    rec = [("f", "A:f"), ("g", "A:g"), ("f", "A:f"), ("h", "A:h"), (None, "java.lang.invoke.LambdaForm$MH:invoke")]
+    assert at.contract_stack(rec, *java) == (("f", "g", "f", "h"), (("truncated",), ("root", "f"), ("edge", "f", "g"), ("edge", "f", "h"), ("own", "h")))
+    assert at.contract_stack([(None, "[unknown]")], *java) == ((), (("truncated",),))
+    py = call_patterns("python")
+    for label, package, entry in (("/usr/lib/python3.11/random.py:shuffle", "random", "random.py:shuffle"),
+                                  ("/v/lib/python3.11/site-packages/numpy/core/a.py:sum", "numpy", "numpy/core/a.py:sum"), ("/opt/x.so:f", None, "/opt/x.so:f")):
+        assert at.contract_stack([(None, "/p/drv.py:<module>"), ("f", "/p/a.py:f"), (None, label)], *py)[1] == (("root", "f"), ("lib", "f", package, entry))
+
+
+def call_run(idle_w=2.0):
+    """Per interval of SERIES: drive -> p -> leaf (3 samples), drive -> q -> lib -> leaf (1), drive -> shuffler -> random (2), [unknown] (1)."""
+    py = call_patterns("python")
+    stacks = {"p": [(None, "/p/d.py:<module>"), ("drive", "/p/t.py:drive"), ("p", "/p/t.py:p"), ("leaf", "/p/t.py:leaf")],
+              "q": [(None, "/p/d.py:<module>"), ("drive", "/p/t.py:drive"), ("q", "/p/t.py:q"), (None, "/usr/lib/python3.11/sched.py:run"), ("q", "/p/t.py:<lambda>"), ("leaf", "/p/t.py:leaf")],
+              "s": [(None, "/p/d.py:<module>"), ("drive", "/p/t.py:drive"), ("shuffler", "/p/t.py:shuffler"), (None, "/usr/lib/python3.11/random.py:shuffle"), (None, "/usr/lib/python3.11/random.py:_randbelow")],
+              "x": [(None, "[unknown]")]}
+    samples = []
+    for k in range(2):
+        for i, s in enumerate("pppqssx"):
+            names, keys = at.contract_stack(stacks[s], *py)
+            samples.append((k * S + i + 1, 1, "main", names or ("[non-project]",), 1.0, keys))
+    return run(SERIES, samples, idle_w=idle_w)
+
+
+def test_keyed_crediting_gives_edges_that_split_the_callees_inclusive_energy_and_library_calls_that_split_self_energy():
+    r = call_run()
+    g = at.call_graph(r, min_samples=1, limits={"callers_per_function": 9, "edges": 99, "library_calls_per_function": 9, "packages": 9})
+    cg, lib = g["call_graph"], g["library_calls"]
+    edges = {(e["caller"], e["callee"]): e for e in cg["edges"]}
+    assert set(edges) == {("drive", "p"), ("drive", "q"), ("drive", "shuffler"), ("p", "leaf"), ("q", "leaf")} and cg["unit"] == "dyn_j"
+    assert edges[("p", "leaf")]["share"] == pytest.approx(0.75) and edges[("q", "leaf")]["share"] == pytest.approx(0.25) and edges[("drive", "p")]["share"] == pytest.approx(1.0)
+    nodes = {n["function"]: n for n in cg["nodes"]}
+    assert "<lambda>" not in nodes and nodes["drive"]["root_samples"] == 12 and nodes["leaf"]["total_samples"] == 8 and cg["truncated"]["samples"] == 2
+    for f, n in nodes.items():   # I1, I2: the edges into f and its root part split its inclusive samples and energy
+        into = [e for e in cg["edges"] if e["callee"] == f]
+        assert sum(e["samples"] for e in into) + n["root_samples"] == n["total_samples"]
+        assert sum(e["energy_j"] for e in into) + n["root_j"] == pytest.approx(n["total_j"])
+    (sh,) = lib["functions"]
+    assert sh["function"] == "shuffler" and sh["calls"][0]["package"] == "random" and sh["calls"][0]["entry"] == "random.py:shuffle" and sh["calls"][0]["share"] == pytest.approx(1.0)
+    assert lib["packages"][0]["package"] == "random" and lib["packages"][0]["functions"] == 1 and lib["packages"][0]["share"] == pytest.approx(sh["library_j"] / sum(n["self_j"] for n in nodes.values()))
+    assert json.dumps(g) == json.dumps(at.call_graph(call_run(), min_samples=1, limits={"callers_per_function": 9, "edges": 99, "library_calls_per_function": 9, "packages": 9})), "deterministic"
+    defs = schemas.load("attribution")["$defs"]
+    for block in ("call_graph", "library_calls"):
+        jsonschema.Draft202012Validator({"$ref": f"#/$defs/{block}", "$defs": defs}).validate(json.loads(json.dumps(g[block])))
+    assert at.call_graph(call_run(None), min_samples=1, limits={"callers_per_function": 9, "edges": 99, "library_calls_per_function": 9, "packages": 9})["call_graph"]["unit"] == "raw_j"
+
+
+def test_call_graph_invariants_fail_loud_and_limits_only_trim_the_report():
+    lim = {"callers_per_function": 9, "edges": 99, "library_calls_per_function": 9, "packages": 9}
+    for key, inv in ((("edge", "p", "leaf"), "I1"), (("lib", "shuffler", "random", "random.py:shuffle"), "I4")):
+        r = call_run()
+        r["keyed"][key]["samples"] += 1
+        with pytest.raises(AssertionError, match=inv):
+            at.call_graph(r, min_samples=1, limits=lim)
+    r = call_run()
+    r["keyed"][("edge", "p", "leaf")]["dyn_j"] += 1.0
+    with pytest.raises(AssertionError, match="I1/I2: dyn"):
+        at.call_graph(r, min_samples=1, limits=lim)
+    r = call_run()
+    r["keyed"][("edge", "ghost", "leaf")] = {"raw_j": 0.0, "dyn_j": 0.0, "samples": 0}
+    with pytest.raises(AssertionError, match="I3"):
+        at.call_graph(r, min_samples=1, limits=lim)
+    g = at.call_graph(call_run(), min_samples=3, limits={**lim, "callers_per_function": 1, "edges": 2})["call_graph"]
+    assert [(e["caller"], e["callee"]) for e in g["edges"]] == [("drive", "p"), ("p", "leaf")] and g["omitted_edges"] == 3

@@ -3,10 +3,11 @@
 Basis 1 (default, sampled): timed on-CPU stack samples of the uninstrumented program, each counter interval's energy
 split over the samples in it. Basis 2 (probe): per-frame aggregates of an instrumented run, a refinement for coarse
 functions (`choose_basis`). Energies come as raw (what the counter read) and dynamic (raw minus idle power x time; None
-while no idle power is calibrated). A sample is (t_ns or None, thread_id, thread_name, frames leaf-last[, period_ns]);
+while no idle power is calibrated). A sample is (t_ns or None, thread_id, thread_name, frames leaf-last[, period_ns[, keys]]);
 times are on the clock of the cumulative energy series [(t_ns, energy_j)]. Every sampled result lists its modelling
 assumptions in run.assumptions: energy is not separated between threads running in the same interval, it is split in
-proportion to the sample weights (period_ns, equal when absent).
+proportion to the sample weights (period_ns, equal when absent). Keys (`contract_stack`: call edges, library calls) are
+credited the sample's energy like a frame (keyed crediting), so `call_graph` derives the call graph from the same split.
 """
 from __future__ import annotations
 
@@ -123,7 +124,8 @@ def sampled_energy(series: Series, samples: list, *, idle_w: Optional[float] = N
 
     Per series interval k: raw_k = dE_k, dyn_k = dE_k - idle_w*dt_k, split over the samples falling in [t_k, t_k+1) in
     proportion to their period_ns (all samples carry one or none; equal weights when none). Self energy goes to the leaf
-    frame, total energy once to every distinct frame of the stack (recursion-safe). Samples of threads whose name matches
+    frame, total energy once to every distinct frame of the stack (recursion-safe), and the sample's energy once to every
+    distinct key it carries (result "keyed": {key: {raw_j, dyn_j, samples}}, {} without keys). Samples of threads whose name matches
     `runtime_thread_pattern` (GC/JIT threads) are summed per thread name in run.runtime_threads, never to methods. An
     interval without samples is unattributed (no division by zero). Intervals keep their sign: a decreasing series is
     counted in negative_intervals and sets valid False (invalid_reason "negative_energy"). Samples without timestamps
@@ -162,6 +164,7 @@ def sampled_energy(series: Series, samples: list, *, idle_w: Optional[float] = N
     n_int = len(series) - 1
     methods: dict[str, dict] = defaultdict(_new_method)
     runtime: dict[str, dict] = defaultdict(lambda: {"raw_j": 0.0, "dyn_j": 0.0})
+    keyed: dict = defaultdict(lambda: {"raw_j": 0.0, "dyn_j": 0.0, "samples": 0})
     blocks = [defaultdict(float) for _ in range(ci_blocks)]
     block_base = [0.0] * ci_blocks
     un_raw = un_dyn = dyn_total = abs_raw = abs_dyn = 0.0
@@ -201,6 +204,9 @@ def sampled_energy(series: Series, samples: list, *, idle_w: Optional[float] = N
                 raise ValueError("a sample without frames")
             for f in set(frames):
                 _credit(methods[f], sr, sd, f == frames[-1])
+            for key in set(s[5] if len(s) > 5 else ()):
+                k = keyed[key]
+                k["raw_j"], k["dyn_j"], k["samples"] = k["raw_j"] + sr, k["dyn_j"] + sd, k["samples"] + 1
             blocks[b][frames[-1]] += sd if dyn else sr
     energy = series[-1][1] - series[0][1]
     outside = len(samples) - len(inside)
@@ -229,7 +235,122 @@ def sampled_energy(series: Series, samples: list, *, idle_w: Optional[float] = N
             ratio = sum(x) / y_sum
             se = math.sqrt(sum((x[b] - ratio * block_base[b]) ** 2 for b in range(ci_blocks)) / (ci_blocks * (ci_blocks - 1))) / (y_sum / ci_blocks)
             m["self_share_ci"] = (ratio - q * se, ratio + q * se)
-    return {"run": run, "methods": out}
+    return {"run": run, "methods": out, "keyed": {k: {**v, "dyn_j": v["dyn_j"] if dyn else None} for k, v in keyed.items()}}
+
+
+def contract_stack(frames: list, skip: re.Pattern, root: re.Pattern, package: re.Pattern) -> tuple[tuple, tuple]:
+    """A raw stack, outermost first, one (project record or None, label) per frame -> (project frames, keys). Frames that
+    are no project record (library, native, runtime) are contracted: consecutive project frames, with or without such
+    frames between them, are caller and callee, and a record next to itself (an anonymous frame resolved to its enclosing
+    function, a callback re-entering its caller) is one frame. The keys, distinct within the sample:
+    ("edge", caller, callee) at the callee's outermost occurrence, or ("root", f) when that occurrence is the first
+    project frame (recursion below the outermost occurrence adds no edge); for the innermost project frame f,
+    ("lib", f, package, entry) when the frames beneath it reach one whose label does not match `skip` (runtime plumbing),
+    the library entry point f called (entry = its label from the `package` match on, package that match's group; the
+    whole label and None without a match), else ("own", f); ("truncated",) when the outermost label does not match `root`
+    (the sampler cut the stack, so the first project frame's caller is unknown)."""
+    names: list = []
+    last = 0
+    for i, (rec, _) in enumerate(frames):
+        if rec is not None:
+            if not names or names[-1] != rec:
+                names.append(rec)
+            last = i
+    keys: list = [] if frames and root.search(frames[0][1]) else [("truncated",)]
+    if not names:
+        return (), tuple(keys)
+    seen: set = set()
+    for j, n in enumerate(names):
+        if n not in seen:
+            seen.add(n)
+            keys.append(("edge", names[j - 1], n) if j else ("root", n))
+    entry = next((lab for _, lab in frames[last + 1:] if not skip.search(lab)), None)
+    m = package.search(entry) if entry is not None else None
+    keys.append(("own", names[-1]) if entry is None else ("lib", names[-1], m["package"] if m else None, entry[m.start("package"):] if m else entry))
+    return tuple(names), tuple(keys)
+
+
+def _cap(rows: list, group, per_group: int, total: int) -> list:
+    """Ranked rows keeping at most `per_group` of each group(row) and `total` overall."""
+    seen: Counter = Counter()
+    kept = []
+    for r in rows:
+        seen[group(r)] += 1
+        if seen[group(r)] <= per_group and len(kept) < total:
+            kept.append(r)
+    return kept
+
+
+def call_graph(res: dict, *, min_samples: int, limits: dict) -> dict:
+    """{"call_graph", "library_calls"} report blocks from a `sampled_energy` result whose samples carried `contract_stack`
+    keys, energies in the run's unit (dynamic, raw while idle_w is None). Invariants, checked on the full data before any
+    cap (AssertionError naming the one broken), per function f of the graph, for samples exactly and for raw and dynamic
+    energy within IDENTITY_RTOL of the run's summed interval magnitudes:
+      I1 sum over callers of edge samples(caller -> f) + root samples(f) == f's total samples, so the edges into f never
+         exceed its inclusive samples;
+      I2 the same identity in energy: the edges into f split its inclusive (total) energy;
+      I3 every edge joins two functions of the graph, each a record of res["methods"]: no edge reaches a non-project frame;
+      I4 own(f) + sum over entries of lib(f, entry) == f's self samples and energy: library calls sit on project functions
+         and split their self energy.
+    Edges and library calls under `min_samples` samples are left out, then the ranked rows (energy, samples, names) are
+    capped by `limits` (callers_per_function, edges, library_calls_per_function, packages); omitted_* count what either
+    dropped. Edge share = energy / callee total energy, library call share = energy / the function's self energy, package
+    share = energy / the summed self energy of the graph's functions (None where the base is not positive). Rows are
+    ordered by energy, samples and names, so a fixed sample list gives one output."""
+    run, methods = res["run"], res["methods"]
+    dyn = run["idle_w"] is not None
+    u, e = ("dyn_j", "dyn") if dyn else ("raw_j", "raw")
+    into: dict = defaultdict(dict)
+    leaf: dict = defaultdict(dict)
+    truncated = {"samples": 0, u: 0.0}
+    for k, v in res["keyed"].items():
+        if k[0] in ("edge", "root"):
+            into[k[-1]][k[1] if k[0] == "edge" else None] = v
+        elif k[0] in ("lib", "own"):
+            leaf[k[1]][k[2:] if k[0] == "lib" else None] = v
+        else:
+            truncated = v
+    for f in into:
+        m = methods.get(f)
+        if m is None or any(c is not None and c not in into for c in into[f]):
+            raise AssertionError(f"I3: call graph edge into {f} joins a function without a record")
+        for parts, whole, n, inv in ((into[f], "total", "total_samples", "I1/I2"), (leaf[f], "self", "samples", "I4")):
+            if sum(v["samples"] for v in parts.values()) != m[n]:
+                raise AssertionError(f"{inv}: samples of {f} do not add up to its {whole} samples")
+            for x in ("raw", "dyn") if dyn else ("raw",):
+                if not _close(math.fsum(v[f"{x}_j"] for v in parts.values()), m[f"{whole}_{x}_j"], run[f"abs_{x}_j"]):
+                    raise AssertionError(f"{inv}: {x} energy of {f} does not add up to its {whole} energy")
+    if leaf.keys() - into.keys():
+        raise AssertionError("I4: a library call on a function outside the call graph")
+    edges = sorted(((c, f, v) for f, cs in into.items() for c, v in cs.items() if c is not None), key=lambda r: (-r[2][u], -r[2]["samples"], r[0], r[1]))
+    kept = _cap([r for r in edges if r[2]["samples"] >= min_samples], lambda r: r[1], limits["callers_per_function"], limits["edges"])
+    calls = sorted(((f, pe, v) for f, ps in leaf.items() for pe, v in ps.items() if pe is not None), key=lambda r: (-r[2][u], -r[2]["samples"], r[0], r[1][0] or "", r[1][1]))
+    shown = _cap([r for r in calls if r[2]["samples"] >= min_samples], lambda r: r[0], limits["library_calls_per_function"], len(calls))
+    per: dict = defaultdict(list)
+    for f, (p, entry), v in shown:
+        per[f].append({"package": p, "entry": entry, "samples": v["samples"], "energy_j": v[u], "share": _share(v[u], methods[f][f"self_{e}_j"])})
+    lib: dict = defaultdict(lambda: {"samples": 0, "energy_j": 0.0, "n": 0})
+    pkg: dict = defaultdict(lambda: {"samples": 0, "energy_j": 0.0, "functions": set()})
+    for f, (p, _), v in calls:
+        for acc in (lib[f], pkg[p]):
+            acc["samples"] += v["samples"]
+            acc["energy_j"] += v[u]
+        lib[f]["n"] += 1
+        pkg[p]["functions"].add(f)
+    base = math.fsum(methods[f][f"self_{e}_j"] for f in sorted(into))
+    packages = sorted(pkg.items(), key=lambda kv: (-kv[1]["energy_j"], -kv[1]["samples"], kv[0] or ""))
+
+    def node(f: str) -> dict:
+        return {"function": f, "self_j": methods[f][f"self_{e}_j"], "total_j": methods[f][f"total_{e}_j"], "samples": methods[f]["samples"],
+                "total_samples": methods[f]["total_samples"], "root_samples": into[f].get(None, {}).get("samples", 0), "root_j": into[f].get(None, {}).get(u, 0.0)}
+    return {"call_graph": {"unit": u, "min_samples": min_samples, "nodes": sorted(map(node, into), key=lambda n: (-n["total_j"], n["function"])),
+                           "edges": [{"caller": c, "callee": f, "samples": v["samples"], "energy_j": v[u], "share": _share(v[u], methods[f][f"total_{e}_j"])} for c, f, v in kept],
+                           "omitted_edges": len(edges) - len(kept), "truncated": {"samples": truncated["samples"], "energy_j": truncated[u]}},
+            "library_calls": {"unit": u, "functions": [{"function": f, "self_j": methods[f][f"self_{e}_j"], "library_samples": a["samples"], "library_j": a["energy_j"],
+                                                        "calls": per[f], "omitted": a["n"] - len(per[f])} for f, a in sorted(lib.items(), key=lambda kv: (-kv[1]["energy_j"], kv[0]))],
+                              "packages": [{"package": p, "samples": a["samples"], "energy_j": a["energy_j"], "share": _share(a["energy_j"], base), "functions": len(a["functions"])}
+                                           for p, a in packages[:limits["packages"]]],
+                              "omitted_packages": max(len(packages) - limits["packages"], 0)}}
 
 
 def static_energy(wall_samples: list, cpu_samples: list, sampled_run: dict, root_thread_id: Any, wall_period_ns: float,

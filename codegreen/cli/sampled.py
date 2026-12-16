@@ -45,31 +45,51 @@ def shell_argv(cmd: str) -> List[str]:
     return ["sh", "-c", cmd] if SHELL_META.search(re.sub(r"'[^']*'", "''", cmd)) else shlex.split(cmd)
 
 
+CALL_PATTERNS = ("anonymous_re", "api_skip_re", "package_re", "stack_root_re")
+NEVER = "(?!)"
+
+
 class FunctionIndex:
-    """The project's functions by simple name: entries (record name, file key, declaration line). A sampled frame is
-    (file, function, line): a Python path inside the project root, a Java class, or no file (native). It resolves to the
+    """The project's functions by simple name: entries (record name, bare name, file key, declaration line). A sampled frame
+    is (file, function, line): a Python path inside the project root, a Java class, or no file (native). It resolves to the
     record whose file matches (a dotted suffix of the project path, without extension and `$Inner`) and whose bare name
     equals the frame's last name component; among several records of one file the nearest declaration at or above the
-    frame's line, and None when the frame has no line and more than one record could own it."""
+    frame's line, and None when the frame has no line and more than one record could own it. `calls` holds the language's
+    line_sampler patterns (CALL_PATTERNS; none of them match without it). A function name matching anonymous_re is an
+    anonymous frame (a lambda, comprehension, compiler clone): with a `name` group it resolves as that name, else to the
+    file's record declared nearest at or above its line; such names are never records themselves."""
 
-    def __init__(self, entries: List[tuple], root: Path, extensions: List[str]):
-        self.root, self.extensions, self.by_name = Path(root), tuple(extensions), defaultdict(list)
+    def __init__(self, entries: List[tuple], root: Path, extensions: List[str], calls: Optional[dict] = None):
+        self.root, self.extensions, self.by_name, self.by_file = Path(root), tuple(extensions), defaultdict(list), defaultdict(list)
+        self.patterns = {k: re.compile(calls[k] if calls is not None else NEVER) for k in CALL_PATTERNS}
         for record, bare, rel, line in entries:
-            self.by_name[bare].append((record, self.key(rel), line))
+            if not self.patterns["anonymous_re"].fullmatch(bare):
+                self.by_name[bare].append((record, self.key(rel), line))
+                self.by_file[self.key(rel)].append((record, line))
 
     def key(self, path: str) -> str:
         path = re.sub(r"\$.*", "", path)
         return (path[:path.rindex(".")] if path.endswith(self.extensions) else path).strip("/").replace("/", ".")
 
+    def file_key(self, file: str) -> Optional[str]:
+        """The file key of a frame's file, "" without a file, None for an absolute path outside the project."""
+        p = Path(file)
+        if file and p.is_absolute():
+            if not p.is_relative_to(self.root):
+                return None
+            file = str(p.relative_to(self.root))
+        return self.key(file) if file else ""
+
     def resolve(self, file: str, func: str, line: Optional[int]) -> Optional[str]:
-        cands = self.by_name.get(re.split(r"::|\.", func)[-1], [])
-        if file:
-            p = Path(file)
-            if p.is_absolute():
-                if not p.is_relative_to(self.root):
-                    return None
-                file = str(p.relative_to(self.root))
-            k = self.key(file)
+        k = self.file_key(file)
+        if k is None:
+            return None
+        anon = self.patterns["anonymous_re"].fullmatch(func)
+        if anon and not anon.groupdict().get("name"):
+            below = [c for f, cs in self.by_file.items() if k and (f == k or f.endswith("." + k)) for c in cs if line and c[1] is not None and c[1] <= line]
+            return max(below, key=lambda c: c[1])[0] if below else None
+        cands = self.by_name.get(re.split(r"::|\.", anon["name"] if anon else func)[-1], [])
+        if k:
             cands = [c for c in cands if c[1] == k or c[1].endswith("." + k)]
         names = {c[0] for c in cands}
         if len(names) == 1:
@@ -78,14 +98,24 @@ class FunctionIndex:
         return max(below, key=lambda c: c[2])[0] if below else None
 
 
+def frame_label(raw: Any, parsed: Optional[tuple]) -> str:
+    """A frame as `contract_stack` matches it: `file:function` for a frame with a file, the function for one without, the
+    raw text for a frame the language's frame_re does not parse (native)."""
+    return str(raw) if parsed is None else f"{parsed[0]}:{parsed[1]}" if parsed[0] else parsed[1]
+
+
 def project_samples(samples: list, norm: Callable[[str], Any], index: FunctionIndex) -> list:
-    """Samples whose frames are project record names, innermost last: frames that are not a project function (library,
+    """Samples whose frames are project record names, innermost last, and whose sixth element holds the sample's
+    `attribution.contract_stack` keys (call edges, library calls): frames that are not a project function (library,
     native, interpreter) are dropped, so their energy is charged to the nearest project caller; a sample with no project
     frame keeps the one frame NON_PROJECT."""
+    p = index.patterns
     out = []
     for t, tid, name, frames, period in samples:
-        names = [r for r in (index.resolve(*f) for f in map(norm, frames) if f is not None) if r]
-        out.append((t, tid, name, tuple(names) or (NON_PROJECT,), period))
+        parsed = [norm(f) for f in frames]
+        names, keys = attribution.contract_stack([(index.resolve(*q) if q is not None else None, frame_label(f, q)) for f, q in zip(frames, parsed)],
+                                                 p["api_skip_re"], p["stack_root_re"], p["package_re"])
+        out.append((t, tid, name, names or (NON_PROJECT,), period, keys))
     return out
 
 
@@ -102,7 +132,7 @@ def attribute(cpu: line_sampling.Recording, wall: Optional[line_sampling.Recordi
     res = attribution.sampled_energy(series, samples, idle_w=idle_w, runtime_thread_pattern=cfg["runtime_thread_pattern"],
                                      ci_blocks=cfg["ci_blocks"], ci_level=cfg["ci_level"], max_outside_fraction=cfg["max_outside_fraction"])
     root = next(iter(wall.roots)) if wall is not None and len(wall.roots) == 1 else None
-    root_wall = [(t, tuple(f for f in fr if f != NON_PROJECT)) for t, k, _, fr, _ in project_samples(wall.samples, norm, index) if k == root and t is not None] if root is not None else []
+    root_wall = [(t, tuple(f for f in fr if f != NON_PROJECT)) for t, k, _, fr, *_ in project_samples(wall.samples, norm, index) if k == root and t is not None] if root is not None else []
     out: Dict[str, Any] = {"sampled": res, "static": None, "flags": list(res["run"]["flags"]), "warnings": {}, "root_wall": root_wall or None}
     pids = {s[1][0] for s in samples}
     why = ("IDLE_UNCALIBRATED: no idle power" if idle_w is None else "no wall pass for this language" if wall is None else
@@ -214,6 +244,38 @@ def run_block(sampled: dict, static: Optional[dict], functions: Dict[str, dict],
             "static": None if static is None else {"schema_version": schema_version("static"), **{k: v for k, v in static.items() if k != "methods"}},
             "concentration": attribution.concentration(shares) if any(x > 0 for x in shares) else None, "identity_residual_j": res,
             "unit": "dyn_j" if dyn else "raw_j"}
+
+
+def _esc(text: str, table: Dict[str, str]) -> str:
+    return "".join(table.get(c, c) for c in text)
+
+
+def render_callgraph(doc: Dict[str, Any], fmt: str, run: int = -1) -> str:
+    """The call graph of one run (index `run`, the last by default) of a `codegreen project` report: json (the run's
+    call_graph and library_calls blocks), dot (Graphviz) or mermaid (flowchart). Nodes are the project functions with
+    their self and total energy, edges carry their energy and share of the callee's total energy. ValueError for a report
+    without a call graph (a failure document, or one written before attribution schema 3) or an unknown format."""
+    try:
+        att = doc["runs"][run]["attribution"]
+        g, lib = att["call_graph"], att["library_calls"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise ValueError(f"run {run} of the report has no call graph (a failed run, or a report written before attribution schema 3): missing {e}") from e
+    if fmt == "json":
+        return json.dumps({"call_graph": g, "library_calls": lib}, indent=2)
+    unit = "J" if g["unit"] == "raw_j" else "J dyn"
+    ids = {n["function"]: f"n{i}" for i, n in enumerate(g["nodes"])}
+    nodes = [(ids[n["function"]], n["function"], f"self {n['self_j']:.4g} {unit}, total {n['total_j']:.4g} {unit}") for n in g["nodes"]]
+    edges = [(ids[e["caller"]], ids[e["callee"]], f"{e['energy_j']:.4g} {unit}" + ("" if e["share"] is None else f" ({100 * e['share']:.1f}%)")) for e in g["edges"]]
+    if fmt == "dot":
+        def q(*parts: str) -> str:
+            return '"' + "\\n".join(_esc(t, {'"': '\\"', "\\": "\\\\"}) for t in parts) + '"'
+        return "\n".join(["digraph callgraph {", "  rankdir=LR;", "  node [shape=box];", *(f"  {i} [label={q(n, t)}];" for i, n, t in nodes),
+                          *(f"  {a} -> {b} [label={q(t)}];" for a, b, t in edges), "}"]) + "\n"
+    if fmt == "mermaid":
+        def q(*parts: str) -> str:
+            return '"' + "<br/>".join(_esc(t, {'"': "#quot;", "<": "#lt;", ">": "#gt;"}) for t in parts) + '"'
+        return "\n".join(["flowchart LR", *(f"  {i}[{q(n, t)}]" for i, n, t in nodes), *(f"  {a} -->|{q(t)}| {b}" for a, b, t in edges)]) + "\n"
+    raise ValueError(f"unknown call graph format {fmt!r}: json, dot or mermaid")
 
 
 def remap_launch(rec: line_sampling.Recording, res) -> line_sampling.Recording:
@@ -456,8 +518,8 @@ def run_report(run_idx: int, s: dict, p: Optional[dict], plains: Optional[List[d
                analysed: set, min_attribution_pct: float, classify: Callable, vcfg: dict, iso_warn: dict, pcfg: dict, launcher: str, sync_device: str, pinned: bool,
                probed: Optional[set] = None) -> Dict[str, Any]:
     """One run's report record from its sampled pass `s` (run_sampled plus attribute and idle) and probe pass `p` (None
-    without one): per-function records (functions_report), the attribution block (run_block, with the GPU domains' results
-    under `gpu`), validity (the sampled run's, the probe run's tagged `probe pass`, sensor, idle, isolation and
+    without one): per-function records (functions_report), the attribution block (run_block, with the call graph and
+    library calls of the sampled pass, attribution.call_graph, and the GPU domains' results under `gpu`), validity (the sampled run's, the probe run's tagged `probe pass`, sensor, idle, isolation and
     SOURCE_NOT_EXERCISED notes) and the overhead check."""
     att = s["att"]
     res = att["sampled"]
@@ -489,6 +551,8 @@ def run_report(run_idx: int, s: dict, p: Optional[dict], plains: Optional[List[d
             if n in functions:
                 functions[n].setdefault("gpu", {})[d] = m
     block = run_block(res, att["static"], functions, att["flags"])
+    calls = load_config()["attribution"]["calls"]
+    block.update(attribution.call_graph(res, min_samples=calls["min_samples"], limits=calls["limits"]))
     block["gpu"] = {d: {"schema_version": schema_version("gpu_attribution"), **g} for d, g in gpu.items()}
     attributed = sum(f["exclusive_energy_j"] for f in functions.values() if f["exclusive_energy_j"] is not None)
     share = {"sampled": "sampled_self_share", "probe": "probe_excl_share_dyn" if dyn else "probe_excl_share_raw"}

@@ -197,6 +197,10 @@
         "library_re": "(?:site|dist)-packages/|/lib/python\\d+(?:\\.\\d+)*/",
         "irreducible_re": "(?i)blas|lapack|\\bmkl|gemm|_multiarray_umath",
         "interpreter_re": "(?:python|pypy)[\\d.]*",
+        "anonymous_re": "<(?:lambda|genexpr|listcomp|dictcomp|setcomp)>",
+        "api_skip_re": "<frozen |/importlib/_bootstrap",
+        "package_re": "(?:(?:site|dist)-packages/|/lib/python\\d+(?:\\.\\d+)*/(?!(?:site|dist)-packages/)|<frozen )(?P<package>[^/:.>\\s]+)",
+        "stack_root_re": ":<module>$|threading\\.py:_bootstrap$",
         "alloc_frames": 1,
         "alloc_top": 50,
         "alloc_interval_s": 0.5
@@ -220,7 +224,11 @@
         "wall_pass": null,
         "wall_run": false,
         "frame_re": "(?P<file>)(?P<func>[\\w~<>:.]+)(?:\\(.*)?(?P<line>)",
-        "library_re": "(?!)"
+        "library_re": "(?!)",
+        "anonymous_re": "(?P<name>.+?)(?:\\.(?:constprop|isra|part|cold|lto_priv)(?:\\.\\d+)?)+",
+        "api_skip_re": "^\\[unknown\\]$|@plt$",
+        "package_re": "^(?P<package>[A-Za-z_]\\w*)::",
+        "stack_root_re": "^(?:_start|__libc_start_main\\w*|__libc_start_call_main|start_thread|clone3?|main)$"
       }
     },
     "cpp": {
@@ -244,7 +252,11 @@
         "wall_pass": null,
         "wall_run": false,
         "frame_re": "(?P<file>)(?P<func>[\\w~<>:.]+)(?:\\(.*)?(?P<line>)",
-        "library_re": "(?!)"
+        "library_re": "(?!)",
+        "anonymous_re": "(?P<name>.+?)(?:\\.(?:constprop|isra|part|cold|lto_priv)(?:\\.\\d+)?)+",
+        "api_skip_re": "^\\[unknown\\]$|@plt$",
+        "package_re": "^(?P<package>[A-Za-z_]\\w*)::",
+        "stack_root_re": "^(?:_start|__libc_start_main\\w*|__libc_start_call_main|start_thread|clone3?|main)$"
       }
     },
     "java": {
@@ -270,7 +282,11 @@
         "root_thread_re": "main|DestroyJavaVM",
         "library_re": "^(?:java|javax|jdk|sun|com\\.sun)\\.",
         "frame_re": "(?!.*\\.so(?:\\.\\d+)*$)(?P<file>[\\w$/.<>-]+)\\.(?P<func>[\\w$<>-]+)(?::(?P<line>\\d+))?(?:_\\[[jiIk0-9]+\\])?",
-        "file_replace": {"/": "."}
+        "file_replace": {"/": "."},
+        "anonymous_re": "lambda\\$(?P<name>[\\w$]+?)\\$\\d+",
+        "api_skip_re": "\\$\\$Lambda|^java\\.lang\\.invoke\\.|^jdk\\.internal\\.reflect\\.|^java\\.lang\\.reflect\\.Method:invoke$|^\\[|^(?:Interpreter|call_stub|JavaCalls::\\S+)$",
+        "package_re": "^(?P<package>[a-z_]\\w*(?:\\.[a-z_]\\w*)*)\\.[A-Z_$]",
+        "stack_root_re": ":main$|^java\\.lang\\.Thread:run(?:With)?$|^(?:start_thread|thread_native_entry|JavaMain|_start|__libc_start_main|clone3?)$"
       }
     },
     "javascript": {
@@ -288,7 +304,11 @@
         "wall_run": false,
         "idle_re": "^\\(idle\\)$",
         "frame_re": "(?P<func>.*) \\((?P<file>[^()]*\\.[cm]?js):(?P<line>\\d+)\\)",
-        "library_re": "node_modules/|^node:"
+        "library_re": "node_modules/|^node:",
+        "anonymous_re": "\\(anonymous\\)",
+        "api_skip_re": "^\\((?:program|garbage collector|idle)\\)$",
+        "package_re": "(?:node_modules/|^node:|\\(node:)(?P<package>(?:@[^/]+/)?[^/:)]+)",
+        "stack_root_re": "^\\((?:root|program)\\)$|:\\(anonymous\\)$"
       }
     }
   },
@@ -399,7 +419,7 @@
     "peaks": {}
   },
   "attribution": {
-    "_comment": "codegreen.analysis.attribution. gpu: trace_env names the environment variable through which the sampled pass hands the workload a file path for a framework profiler trace (attributed per GPU domain by codegreen.analysis.gpu_attribution), framework its GPU_FRAMEWORKS entry. default_basis: 'sampled' reports timed on-CPU stack-sample energy as primary, 'auto' applies basis_rule per function (probe basis only for coarse functions). runtime_thread_pattern (regex, matched at the start of the thread name): JVM GC/JIT/service threads and CodeGreen's own threads, whose energy is reported per thread name and never charged to methods. ci_blocks: contiguous blocks of the run for batch-means ratio confidence intervals of sampled shares (>= 2, exact Student quantile); ci_level their coverage. max_outside_fraction: share of samples falling outside the energy series above which a run is flagged SAMPLES_OUTSIDE_WINDOW. basis_rule: probe basis iff mean call wall >= min_updates_per_call x the provider's update interval AND probe cost / exclusive wall <= max_probe_fraction AND call CPU/wall >= min_cpu_util AND the exclusive pieces between child calls span >= min_excl_segment_updates counter updates AND thread CPU is available AND the probe run has idle power when the report is dynamic (else basis_reason no_probe_idle). min_ratio_ticks: a probe frame whose mean call window spans fewer process-CPU clock steps than this (a JVM ticks at 10 ms) carries probe_quality ratio_quantized, as its per-activation CPU share is then the Java poller's process CPU rate (instrumentation.probe.cpu_slope_ms, cpu_track_polls), not its own. static.root_thread_only: static (idle) energy goes to frames of the root thread, and only when every on-CPU sample came from it.",
+    "_comment": "codegreen.analysis.attribution. gpu: trace_env names the environment variable through which the sampled pass hands the workload a file path for a framework profiler trace (attributed per GPU domain by codegreen.analysis.gpu_attribution), framework its GPU_FRAMEWORKS entry. default_basis: 'sampled' reports timed on-CPU stack-sample energy as primary, 'auto' applies basis_rule per function (probe basis only for coarse functions). runtime_thread_pattern (regex, matched at the start of the thread name): JVM GC/JIT/service threads and CodeGreen's own threads, whose energy is reported per thread name and never charged to methods. ci_blocks: contiguous blocks of the run for batch-means ratio confidence intervals of sampled shares (>= 2, exact Student quantile); ci_level their coverage. max_outside_fraction: share of samples falling outside the energy series above which a run is flagged SAMPLES_OUTSIDE_WINDOW. basis_rule: probe basis iff mean call wall >= min_updates_per_call x the provider's update interval AND probe cost / exclusive wall <= max_probe_fraction AND call CPU/wall >= min_cpu_util AND the exclusive pieces between child calls span >= min_excl_segment_updates counter updates AND thread CPU is available AND the probe run has idle power when the report is dynamic (else basis_reason no_probe_idle). min_ratio_ticks: a probe frame whose mean call window spans fewer process-CPU clock steps than this (a JVM ticks at 10 ms) carries probe_quality ratio_quantized, as its per-activation CPU share is then the Java poller's process CPU rate (instrumentation.probe.cpu_slope_ms, cpu_track_polls), not its own. static.root_thread_only: static (idle) energy goes to frames of the root thread, and only when every on-CPU sample came from it. calls: the call graph and library calls of the sampled pass (attribution.contract_stack, attribution.call_graph): edges and library calls with fewer than min_samples samples are left out of the report, and limits caps what it lists (callers_per_function: edges into one function, edges: all edges, library_calls_per_function, packages), ranked by energy; the invariants are checked before any cap. Per language, languages.<lang>.line_sampler holds the call patterns, matched against a frame's label (file:function, the function for a frame without a file, the raw frame when frame_re does not parse it): anonymous_re (matched on the function name) marks a lambda, comprehension or compiler clone, resolved to the function its name group names, else to the record of its file declared nearest at or above its line; api_skip_re marks runtime plumbing (reflection, invokers, stubs) passed over when looking for the library entry point a project function called; package_re derives the library package (group package) and the entry label (from that group on); stack_root_re marks the frames a complete stack starts with (other stacks count as truncated).",
     "default_basis": "sampled",
     "runtime_thread_pattern": "(GC Thread|G1 |ZGC|Shenandoah|C[12] CompilerThre|VM Thread|VM Periodic|Service Thread|Sweeper thread|Common-Cleaner|Signal Dispatcher|Reference Handler|Finalizer|Attach Listener|Notification Thread|Monitor Deflati|Async-profiler|\\[tid=|codegreen)",
     "ci_blocks": 10,
@@ -407,6 +427,7 @@
     "max_outside_fraction": 0.1,
     "basis_rule": {"min_updates_per_call": 10, "max_probe_fraction": 0.1, "min_cpu_util": 0.9, "min_excl_segment_updates": 1, "min_ratio_ticks": 10},
     "static": {"root_thread_only": true},
+    "calls": {"min_samples": 1, "limits": {"callers_per_function": 32, "edges": 2000, "library_calls_per_function": 16, "packages": 200}},
     "gpu": {"trace_env": "CODEGREEN_GPU_TRACE", "framework": "torch"}
   },
   "validate": {
@@ -466,7 +487,7 @@
     }
   },
   "report": {
-    "schemas": {"run": "2", "measure": "2", "project": "2", "timeseries": "2", "calibration": "2", "validate": "2", "cp_sum": "2", "cp_meta": "2", "session": "2", "attribution": "2", "project_function": "2", "static": "2", "gpu_attribution": "2"}
+    "schemas": {"run": "2", "measure": "2", "project": "2", "timeseries": "2", "calibration": "2", "validate": "2", "cp_sum": "2", "cp_meta": "2", "session": "2", "attribution": "3", "project_function": "2", "static": "2", "gpu_attribution": "2"}
   },
   "call_graph": {
     "confidence": {"resolved": 0.95, "same_scope": 0.90, "name_match": 0.85, "unique_name": 0.75, "ambiguous": 0.5}

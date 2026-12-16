@@ -16,8 +16,8 @@ from codegreen.cli import sampled as sm
 S = 10**9
 
 
-def index(*entries, root="/p", ext=(".py",)):
-    return sm.FunctionIndex(list(entries), Path(root), list(ext))
+def index(*entries, root="/p", ext=(".py",), calls=None):
+    return sm.FunctionIndex(list(entries), Path(root), list(ext), calls)
 
 
 def test_frames_resolve_by_file_and_name_then_by_nearest_declaration():
@@ -621,7 +621,7 @@ def test_the_output_file_is_the_json_document_and_validates_against_the_schema(t
     saved = json.loads((out / "project_results.json").read_text())
     assert r.exit_code == 0 and saved == doc and doc["success"] is True and doc["schema_version"] == "2"
     jsonschema.Draft202012Validator(schemas.load("project")).validate(saved)
-    assert doc["runs"][0]["attribution"]["schema_version"] == "2" and doc["runs"][0]["functions"]["main"]["calls"] is None and doc["runs"][0]["functions"]["main"]["energy_per_call_uj"] is None
+    assert doc["runs"][0]["attribution"]["schema_version"] == "3" and doc["runs"][0]["functions"]["main"]["calls"] is None and doc["runs"][0]["functions"]["main"]["energy_per_call_uj"] is None
     assert all(doc["meta"]["path_rewrites"][k] == doc["meta"]["copy"] for k in doc["meta"]["path_rewrites"]) and str(tmp_path.resolve()) in doc["meta"]["path_rewrites"]
 
 
@@ -742,3 +742,44 @@ def test_the_single_process_probe_energy_check_and_the_probe_pass_write_guard(tm
     monkeypatch.setattr(pj, "make_copy", leaking_copy)
     r, doc = run_project(tmp_path, monkeypatch, "--basis", "probe")
     assert doc["success"] is False and doc["failure"]["code"] == "WRITE_OUTSIDE_COPY" and "w.py" in doc["error"] and "heavy" in (tmp_path / "w.py").read_text() and "codegreen" not in (tmp_path / "w.py").read_text()
+
+
+def test_anonymous_frames_resolve_to_their_enclosing_function_and_are_never_records():
+    py = index(("t.q", "q", "t.py", 3), ("t.p", "p", "t.py", 9), ("t.x", "<lambda>", "t.py", 4), calls=pj.load_config()["languages"]["python"]["line_sampler"])
+    assert py.resolve("/p/t.py", "<lambda>", 5) == "t.q" and py.resolve("/p/t.py", "<genexpr>", 10) == "t.p" and py.resolve("/p/t.py", "<lambda>", 2) is None
+    assert py.resolve("/p/t.py", "<lambda>", None) is None and "<lambda>" not in py.by_name and py.resolve("/usr/lib/x.py", "<lambda>", 5) is None
+    java = index(("Truth.main", "main", "Truth.java", 30), calls=pj.load_config()["languages"]["java"]["line_sampler"], ext=(".java",))
+    assert java.resolve("Truth", "lambda$main$0", 31) == "Truth.main" and java.resolve("Truth", "lambda$spawn$1", 31) is None
+    c = index(("work", "work", "w.c", 3), calls=pj.load_config()["languages"]["c"]["line_sampler"], ext=(".c",))
+    assert c.resolve("", "work.constprop.0", None) == c.resolve("", "work.isra.0.part.1", None) == c.resolve("", "work", None) == "work"
+    assert index(("t.q", "q", "t.py", 3)).resolve("/p/t.py", "<lambda>", 5) is None, "without call patterns nothing is anonymous"
+
+
+def test_project_samples_carry_the_contracted_stack_keys_from_parsed_frame_labels():
+    from codegreen.analysis.line_sampling import frame_parser
+    ix = index(("t.q", "q", "t.py", 3), ("t.leaf", "leaf", "t.py", 9), calls=pj.load_config()["languages"]["python"]["line_sampler"])
+    raw = ("<module> (/p/d.py:1)", "q (/p/t.py:4)", "run (/usr/lib/python3.11/sched.py:151)", "<lambda> (/p/t.py:5)", "leaf (/p/t.py:10)", "shuffle (/usr/lib/python3.11/random.py:360)")
+    (out,) = sm.project_samples([(None, (1, 1), "t", raw, 1)], frame_parser("python"), ix)
+    assert out[3] == ("t.q", "t.leaf") and out[5] == (("root", "t.q"), ("edge", "t.q", "t.leaf"), ("lib", "t.leaf", "random", "random.py:shuffle"))
+
+
+def test_project_reports_carry_the_call_graph_and_the_callgraph_command_renders_it(tmp_path, monkeypatch, fake_sampled):
+    from typer.testing import CliRunner
+    import codegreen.cli.cli as cli
+    (tmp_path / "w.py").write_text('import random\n\n\ndef main():\n    q()\n\n\ndef q():\n    (lambda: leaf())()\n\n\ndef leaf():\n    random.shuffle([1, 2])\n\n\nmain()\n')
+    fake_sampled([[("w.py", "main", 5), ("w.py", "q", 9), ("w.py", "<lambda>", 9), ("w.py", "leaf", 13)]] * 4)
+    out = tmp_path / "out"
+    r, doc = run_project(tmp_path, monkeypatch, "-o", str(out))
+    att = doc["runs"][0]["attribution"]
+    assert [(e["caller"], e["callee"]) for e in att["call_graph"]["edges"]] == [("main", "q"), ("q", "leaf")] and att["library_calls"]["functions"] == []
+    assert {n["function"] for n in att["call_graph"]["nodes"]} == {"main", "q", "leaf"} and att["call_graph"]["edges"][1]["share"] == pytest.approx(1.0)
+    report = out / "project_results.json"
+    js = CliRunner().invoke(cli.app, ["callgraph", str(report)])
+    assert js.exit_code == 0 and json.loads(js.stdout)["call_graph"] == att["call_graph"]
+    dot = CliRunner().invoke(cli.app, ["callgraph", str(report), "--format", "dot"]).stdout
+    assert dot.startswith("digraph callgraph {") and '  n2 -> n0 [label="' in dot and dot.count("->") == 2 and '\\nself ' in dot
+    mm = CliRunner().invoke(cli.app, ["callgraph", str(report), "-f", "mermaid"]).stdout
+    assert mm.startswith("flowchart LR") and mm.count("-->|") == 2 and "<br/>self " in mm
+    assert CliRunner().invoke(cli.app, ["callgraph", str(report), "-f", "svg"]).exit_code == 1
+    (tmp_path / "failed.json").write_text(json.dumps({"success": False, "error": "x", "failure": {"code": "X"}}))
+    assert CliRunner().invoke(cli.app, ["callgraph", str(tmp_path / "failed.json")]).exit_code == 1

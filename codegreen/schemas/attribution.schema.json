@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "attribution.schema.json",
-  "title": "CodeGreen attribution result: sampled_energy (run, methods) and choose_basis (functions)",
+  "title": "CodeGreen attribution result: sampled_energy (run, methods), choose_basis (functions) and call_graph (call_graph, library_calls; also in each project run's attribution block)",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": "2"
+      "const": "3"
     },
     "run": {
       "type": "object",
@@ -17,11 +17,42 @@
       "type": "object",
       "additionalProperties": {"type": "object", "properties": {"self_raw_j": {"type": "number"}, "total_raw_j": {"type": "number"}, "self_dyn_j": {"type": ["number", "null"]}, "total_dyn_j": {"type": ["number", "null"]}, "self_share": {"type": ["number", "null"]}, "total_share": {"type": ["number", "null"]}, "samples": {"type": "integer", "minimum": 0}, "total_samples": {"type": "integer", "minimum": 0}, "self_share_ci": {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}]}}, "required": ["self_raw_j", "total_raw_j", "self_dyn_j", "total_dyn_j", "self_share", "total_share", "samples", "total_samples", "self_share_ci"], "additionalProperties": false}
     },
+    "call_graph": {"$ref": "#/$defs/call_graph"},
+    "library_calls": {"$ref": "#/$defs/library_calls"},
     "functions": {
       "type": "object",
       "additionalProperties": {"type": "object", "properties": {"primary_basis": {"enum": ["sampled", "probe", null]}, "basis_reason": {"enum": ["default_sampled", "rule_probe", "forced_probe", "no_probe", "no_thread_cpu", "short_calls", "short_segments", "no_probe_cost", "probe_dominated", "low_cpu_util"]}, "basis_disagreement": {"type": ["number", "null"], "minimum": 0}}, "required": ["primary_basis", "basis_reason", "basis_disagreement"]}
     }
   },
   "required": ["run", "methods"],
-  "additionalProperties": true
+  "additionalProperties": true,
+  "$defs": {
+    "unit": {"enum": ["dyn_j", "raw_j"]},
+    "share": {"type": ["number", "null"]},
+    "call_graph": {
+      "type": "object",
+      "properties": {
+        "unit": {"$ref": "#/$defs/unit"},
+        "min_samples": {"type": "integer", "minimum": 1},
+        "nodes": {"type": "array", "items": {"type": "object", "properties": {"function": {"type": "string"}, "self_j": {"type": "number"}, "total_j": {"type": "number"}, "samples": {"type": "integer", "minimum": 0}, "total_samples": {"type": "integer", "minimum": 1}, "root_samples": {"type": "integer", "minimum": 0}, "root_j": {"type": "number"}}, "required": ["function", "self_j", "total_j", "samples", "total_samples", "root_samples", "root_j"], "additionalProperties": false}},
+        "edges": {"type": "array", "items": {"type": "object", "properties": {"caller": {"type": "string"}, "callee": {"type": "string"}, "samples": {"type": "integer", "minimum": 1}, "energy_j": {"type": "number"}, "share": {"$ref": "#/$defs/share"}}, "required": ["caller", "callee", "samples", "energy_j", "share"], "additionalProperties": false}},
+        "omitted_edges": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "object", "properties": {"samples": {"type": "integer", "minimum": 0}, "energy_j": {"type": "number"}}, "required": ["samples", "energy_j"], "additionalProperties": false}
+      },
+      "required": ["unit", "min_samples", "nodes", "edges", "omitted_edges", "truncated"],
+      "additionalProperties": false
+    },
+    "library_call": {"type": "object", "properties": {"package": {"type": ["string", "null"]}, "entry": {"type": "string"}, "samples": {"type": "integer", "minimum": 1}, "energy_j": {"type": "number"}, "share": {"$ref": "#/$defs/share"}}, "required": ["package", "entry", "samples", "energy_j", "share"], "additionalProperties": false},
+    "library_calls": {
+      "type": "object",
+      "properties": {
+        "unit": {"$ref": "#/$defs/unit"},
+        "functions": {"type": "array", "items": {"type": "object", "properties": {"function": {"type": "string"}, "self_j": {"type": "number"}, "library_samples": {"type": "integer", "minimum": 1}, "library_j": {"type": "number"}, "calls": {"type": "array", "items": {"$ref": "#/$defs/library_call"}}, "omitted": {"type": "integer", "minimum": 0}}, "required": ["function", "self_j", "library_samples", "library_j", "calls", "omitted"], "additionalProperties": false}},
+        "packages": {"type": "array", "items": {"type": "object", "properties": {"package": {"type": ["string", "null"]}, "samples": {"type": "integer", "minimum": 1}, "energy_j": {"type": "number"}, "share": {"$ref": "#/$defs/share"}, "functions": {"type": "integer", "minimum": 1}}, "required": ["package", "samples", "energy_j", "share", "functions"], "additionalProperties": false}},
+        "omitted_packages": {"type": "integer", "minimum": 0}
+      },
+      "required": ["unit", "functions", "packages", "omitted_packages"],
+      "additionalProperties": false
+    }
+  }
 }

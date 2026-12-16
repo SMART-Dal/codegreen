@@ -1309,6 +1309,21 @@ def timeline_cmd(
     print(json.dumps(tl.analyze(tr, rel_change=rel_change, confirm=confirm, gap_min_ns=int(gap_min_us * 1000),
                                 launch_bound_frac=launch_bound_frac), indent=2, default=str))
 
+def callgraph_cmd(
+    report: Annotated[Path, typer.Argument(help="A `codegreen project` report (--json output or -o DIR/project_results.json)")],
+    fmt: Annotated[str, typer.Option("--format", "-f", help="json, dot (Graphviz) or mermaid")] = "json",
+    run: Annotated[int, typer.Option("--run", help="Index of the run in the report's runs (-1: the last)")] = -1,
+):
+    """Render the call graph of an existing project report: project functions with their self and total energy,
+    caller -> callee edges with their energy and share of the callee's total (json also lists the library calls).
+    Runs no measurement."""
+    from codegreen.cli.sampled import render_callgraph
+    try:
+        print(render_callgraph(json.loads(report.read_text()), fmt, run), end="")
+    except (ValueError, OSError) as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        raise typer.Exit(1)
+
 app.add_typer(calibrate_app, name="calibrate", rich_help_panel="Setup")
 app.command("measure", rich_help_panel="Measurement")(measure_energy)
 app.command("analyze", rich_help_panel="Measurement")(analyze_code_structure)
@@ -1329,6 +1344,7 @@ app.command("run", rich_help_panel="Measurement")(run_command)
 app.command("monitor", rich_help_panel="Measurement")(monitor_energy)
 app.command("project", rich_help_panel="Measurement")(project_energy)
 app.command("timeline", rich_help_panel="Measurement")(timeline_cmd)
+app.command("callgraph", rich_help_panel="Measurement")(callgraph_cmd)
 
 def main_cli():
     """Main entry point for the CLI."""
