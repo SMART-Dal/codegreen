@@ -109,12 +109,16 @@ def project_samples(samples: list, norm: Callable[[str], Any], index: FunctionIn
     `attribution.contract_stack` keys (call edges, library calls): frames that are not a project function (library,
     native, interpreter) are dropped, so their energy is charged to the nearest project caller; a sample with no project
     frame keeps the one frame NON_PROJECT."""
-    p = index.patterns
+    p, seen = index.patterns, {}
     out = []
+
+    def frame(raw: Any) -> tuple:
+        if raw not in seen:
+            q = norm(raw)
+            seen[raw] = (index.resolve(*q) if q is not None else None, frame_label(raw, q))
+        return seen[raw]
     for t, tid, name, frames, period in samples:
-        parsed = [norm(f) for f in frames]
-        names, keys = attribution.contract_stack([(index.resolve(*q) if q is not None else None, frame_label(f, q)) for f, q in zip(frames, parsed)],
-                                                 p["api_skip_re"], p["stack_root_re"], p["package_re"])
+        names, keys = attribution.contract_stack([frame(f) for f in frames], p["api_skip_re"], p["stack_root_re"], p["package_re"])
         out.append((t, tid, name, names or (NON_PROJECT,), period, keys))
     return out
 
