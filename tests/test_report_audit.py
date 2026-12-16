@@ -3179,7 +3179,7 @@ class TestSchemaVersions:
     def test_every_document_kind_has_a_schema_version(self):
         cfg = json.loads((_CG_REPO / "codegreen" / "config.json").read_text())
         assert set(cfg["report"]["schemas"]) >= {"run", "measure", "project", "timeseries", "calibration", "validate", "cp_sum", "session"}
-        assert set(cfg["report"]["schemas"].values()) == {"2"}
+        assert set(cfg["report"]["schemas"].values()) == {"2", "3"} and cfg["report"]["schemas"]["attribution"] == "3"
 
     def test_build_meta_block_reads_the_config(self):
         from codegreen.instrumentation.language_runtimes.python import codegreen_runtime as rt
