@@ -1,6 +1,11 @@
 import java.io.FileWriter;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.stream.LongStream;
 
 public class Truth {
     static volatile long sink;
@@ -16,6 +21,34 @@ public class Truth {
         long x = n | 1;
         for (long i = 0; i < n; i++) { x ^= x << 13; x ^= x >>> 7; x ^= x << 17; }
         return x;
+    }
+
+    static long leaf(long n) {
+        long x = n | 1;
+        for (long i = 0; i < n; i++) { x ^= x << 13; x ^= x >>> 7; x ^= x << 17; }
+        return x;
+    }
+
+    static long p(long n) { return leaf(n); }
+
+    static long q(long n) {
+        long[] r = new long[1];
+        LongStream.of(n).forEach(k -> r[0] = leaf(k));
+        return r[0];
+    }
+
+    static void shuffler(List<Integer> xs, long k, Random rnd) { for (long i = 0; i < k; i++) Collections.shuffle(xs, rnd); }
+
+    static long[] drive(long total, long call) {
+        long cp = 0, cq = 0;
+        for (long done = 0; done < total; done += 4 * call) {
+            sink += p(call); sink += p(call); sink += p(call); cp += 3 * call;
+            sink += q(call); cq += call;
+        }
+        List<Integer> xs = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) xs.add(i);
+        shuffler(xs, total / 20000, new Random(1));
+        return new long[] {cp, cq};
     }
 
     static void idle(long ms) throws InterruptedException { Thread.sleep(ms); }
@@ -62,6 +95,10 @@ public class Truth {
                 t0 = MX.getCurrentThreadCpuTime(); w0 = System.nanoTime(); sink += a(total);
                 ca = MX.getCurrentThreadCpuTime() - t0;
                 emit("{\"a\": " + ca + ", \"idle\": " + ci + "}", "{\"a\": " + (System.nanoTime() - w0) / 1e9 + ", \"idle\": " + wi / 1e9 + "}");
+                break;
+            case "calls":
+                long[] c = drive(total, call);
+                emit("{\"p\": " + c[0] + ", \"q\": " + c[1] + "}", "{}");
                 break;
             default:
                 throw new IllegalArgumentException(mode);

@@ -213,9 +213,64 @@ def check_energy_shares(c: Case, basis: str) -> List[Dict[str, Any]]:
             out.append(crit(c.name, "energy_shares", PASS, f"{f}: share {m:.4f} vs energy truth {truth:.4f}", basis, tolerance=e["tolerance"], **facts))
     return out
 
+def graph_block(c: Case, basis: str, field: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    path = c.cfg["fields"][field]
+    found, block = lookup(c.docs[basis], path)
+    return (block if found and isinstance(block, dict) else None), path
+
+def truth_edges(c: Case) -> set:
+    return {(f, c.spec["callee"]) for f in c.truth} | {tuple(e) for e in c.spec.get("edges", [])}
+
+def check_call_edges(c: Case, basis: str) -> List[Dict[str, Any]]:
+    """The recovered call edges among the program's named functions (its truth callers, callee, edges and library
+    functions) are exactly the program's edges: none missing, none spurious."""
+    g, path = graph_block(c, basis, "call_graph")
+    if g is None:
+        return [crit(c.name, "call_edges", UNAVAILABLE, f"report field {path} is missing", basis, field=path)]
+    want = truth_edges(c)
+    named = {f for e in want for f in e} | set(c.spec.get("library", {}))
+    got = {(short_name(e["caller"]), short_name(e["callee"])) for e in g["edges"]} & {(a, b) for a in named for b in named}
+    missing, spurious = sorted(want - got), sorted(got - want)
+    why = "; ".join(x for x in (missing and f"missing {missing}", spurious and f"spurious {spurious}") if x)
+    return [crit(c.name, "call_edges", FAIL if why else PASS, why or f"{len(want)} edges recovered, none spurious", basis, truth=sorted(want), measured=sorted(got))]
+
+def check_edge_shares(c: Case, basis: str) -> List[Dict[str, Any]]:
+    """Each truth caller's share of the callee's inclusive energy (its edge's share, normalised over the truth callers)
+    within max_abs_err of the truth; UNINFORMATIVE as `shares` is, over the samples of those edges."""
+    g, path = graph_block(c, basis, "call_graph")
+    if g is None:
+        return [crit(c.name, "edge_shares", UNAVAILABLE, f"report field {path} is missing", basis, field=path)]
+    callee, tol, z = c.spec["callee"], c.cfg["max_abs_err"], c.cfg["shares_z"]
+    into = {f: [e for e in g["edges"] if short_name(e["caller"]) == f and short_name(e["callee"]) == callee and e["share"] is not None] for f in c.truth}
+    total, n = sum(e["share"] for es in into.values() for e in es), sum(e["samples"] for es in into.values() for e in es)
+    out = []
+    for f, truth in c.truth.items():
+        if not into[f] or total <= 0:
+            out.append(crit(c.name, "edge_shares", FAIL, f"{f} -> {callee}: no edge with a share in the report", basis, function=f, truth=truth))
+            continue
+        m = sum(e["share"] for e in into[f]) / total
+        sd = math.sqrt(truth * (1 - truth) / n)
+        status, why = (UNINFORMATIVE, f" ({n} samples: {z} x sd {sd:.4f} at the truth exceeds the tolerance)") if z * sd > tol else (PASS if abs(m - truth) <= tol else FAIL, "")
+        out.append(crit(c.name, "edge_shares", status, f"{f} -> {callee}: share {m:.4f} vs truth {truth:.4f}" + why, basis, function=f, truth=truth, measured=m, abs_err=abs(m - truth), tolerance=tol, sd=sd))
+    return out
+
+def check_library_calls(c: Case, basis: str) -> List[Dict[str, Any]]:
+    """Each library function's share of its self energy spent in calls into its truth package within max_abs_err."""
+    lib, path = graph_block(c, basis, "library_calls")
+    if lib is None:
+        return [crit(c.name, "library_calls", UNAVAILABLE, f"report field {path} is missing", basis, field=path)]
+    out, tol = [], c.cfg["max_abs_err"]
+    for f, t in c.spec["library"].items():
+        calls = [x for r in lib["functions"] if short_name(r["function"]) == f for x in r["calls"] if x["package"] == t["package"] and x["share"] is not None]
+        m = sum(x["share"] for x in calls)
+        out.append(crit(c.name, "library_calls", PASS if abs(m - t["share"]) <= tol else FAIL, f"{f}: share {m:.4f} of its self energy in {t['package']} ({', '.join(sorted({x['entry'] for x in calls})) or 'no call'}) vs truth {t['share']:.4f}",
+                        basis, function=f, truth=t["share"], measured=m, abs_err=abs(m - t["share"]), tolerance=tol))
+    return out
+
 CHECKS: Dict[str, Callable[[Case, str], List[Dict[str, Any]]]] = {
     "shares": check_shares, "dyn_sum": check_dyn_sum, "sleeper": check_sleeper, "static_wall": check_static_wall,
-    "overhead": check_overhead, "energy_shares": check_energy_shares}
+    "overhead": check_overhead, "energy_shares": check_energy_shares, "call_edges": check_call_edges, "edge_shares": check_edge_shares,
+    "library_calls": check_library_calls}
 
 def normalise(weights: Dict[str, float], groups: Optional[List[List[str]]] = None) -> Dict[str, float]:
     """Weights as shares of their total, or, with groups, of their group's total (a function in no group has weight 0)."""
@@ -311,6 +366,8 @@ def run_program(name: str, spec: Dict[str, Any], cfg: Dict[str, Any], runs_dir: 
                 return [crit(name, "energy_shares", UNAVAILABLE, why)]
         out, docs, runs = [], {}, {}
         for basis, bcfg in cfg["bases"].items():
+            if not set(checks) - set(bcfg.get("skip", [])):
+                continue
             key = json.dumps([bcfg["project_args"], run_cmd(spec, basis)])
             if key not in runs:
                 args = ["project", spec["language"], str(work), "-b", sh(spec["build_cmd"]), "-r", sh(run_cmd(spec, basis)), "-s", spec["source_glob"],

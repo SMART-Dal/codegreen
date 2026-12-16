@@ -108,7 +108,7 @@ Top-level fields:
 | `overhead` | The last run's overhead check (`null` without `--overhead-check`) |
 | `attribution_pct`, `attribution_warning` | Last run: the project functions' summed primary self energy as a percentage of the run's energy in `energy_unit`. Below `--min-attribution-pct` (default 25) the warning `LOW_ATTRIBUTION` says the per-function shares cover only part of the run |
 | `validity` | Every run's verdict merged, each text prefixed `run N:` |
-| `runs` | One entry per repetition: `run_idx`, `total_energy_j`, `window_energy_j`, `wall_time_s`, `avg_power_w`, `attributed_energy_j` (= `exclusive_energy_j`), `energy_unit`, `attribution_pct`, `attribution_warning`, `sensors`, `domains_split` (per-domain `dynamic_j` and `static_j`, `null` without a usable idle calibration), `functions`, `attribution`, `overhead`, `probe_run`, `launcher`, `total_checkpoints`, `sampler`, `validity`, `resolution_ns` |
+| `runs` | One entry per repetition: `run_idx`, `total_energy_j`, `window_energy_j`, `wall_time_s`, `avg_power_w`, `attributed_energy_j` (= `exclusive_energy_j`), `energy_unit`, `attribution_pct`, `attribution_warning`, `sensors`, `domains_split` (per-domain `dynamic_j` and `static_j`, `null` without a usable idle calibration), `functions`, `attribution` (with `call_graph` and `library_calls`), `overhead`, `probe_run`, `launcher`, `total_checkpoints`, `sampler`, `validity`, `resolution_ns` |
 | `hotspots` | The last run's functions ranked by exclusive share, each with `rank`, `function` and the fields below |
 | `meta` | Run facts, `copy`, `copy_kept` and `path_rewrites` |
 
@@ -182,6 +182,26 @@ Verdicts, in the order they are tested (the first match wins, thresholds are the
 A function with `primary_basis` `null` has no energy on the chosen basis (no record, or under `--basis probe` a record
 without thread CPU time or without idle power in a dynamic report, `basis_reason` `no_thread_cpu` or `no_probe_idle`): its
 energy fields are `null` and its verdict `unmeasured`, never 0 J.
+
+### Call graph and library calls
+
+`runs[i].attribution.call_graph` and `runs[i].attribution.library_calls` come from the sampled pass's stacks (see
+[Attribution Model](attribution-model.md#call-graph-and-library-calls) for the rules and invariants). Energies are in the
+run's `unit` (`dyn_j` when idle power is calibrated, else `raw_j`).
+
+| Field | Meaning |
+|---|---|
+| `call_graph.nodes[]` | Project functions seen in a stack: `function`, `self_j`, `total_j`, `samples`, `total_samples`, and `root_samples`, `root_j` (where the function is the first project frame) |
+| `call_graph.edges[]` | `caller`, `callee`, `samples`, `energy_j` (the callee's inclusive energy reached through this caller) and `share` (of the callee's `total_j`; `null` when that is not positive) |
+| `call_graph.omitted_edges` | Edges left out by `attribution.calls.min_samples` or the `attribution.calls.limits` caps (ranked by energy) |
+| `call_graph.truncated` | `samples` and `energy_j` of stacks whose outermost frame does not match the language's `stack_root_re` |
+| `library_calls.functions[]` | Per function that called a library: `self_j`, `library_samples`, `library_j` (all its library calls), `calls[]` (`package`, `entry`, `samples`, `energy_j`, `share` of the function's `self_j`) and `omitted` |
+| `library_calls.packages[]` | Project-wide per package: `package`, `samples`, `energy_j`, `share` (of the graph's summed self energy) and `functions` (how many called it); `omitted_packages` counts those past the cap |
+
+The entry point is the frame's label from the package on, for example `java.util.Collections:shuffle` or
+`random.py:shuffle`; `package` is `null` when the language's `package_re` does not match (a native frame without a
+library prefix). [`codegreen callgraph`](cli-reference.md#callgraph) renders a saved report's graph as JSON, Graphviz or
+Mermaid.
 
 ### Record names
 

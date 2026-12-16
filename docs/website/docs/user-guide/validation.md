@@ -23,6 +23,7 @@ copy, so the installed files are never instrumented.
 | `<lang>_threads` | three threads run `a`, one thread sleeps in `idle` then runs `b`, the main thread blocks in `wait`/`await` | per-thread CPU time measured by the program; sleepers 0 |
 | `<lang>_idle` | the main thread sleeps in `idle`, then computes in `a` | `idle` holds no CPU time; its static energy is proportional to its wall time |
 | `<lang>_energy` | `vec` (compute-bound on cache-resident data) and `mem` (memory-bound on a large buffer) | energy share of each function when it runs alone |
+| `<lang>_calls` | `drive` calls `p` three times and `q` once per round, both run identical work in `leaf` (`q` through a library scheduler or stream and a lambda), then `shuffler` shuffles a list through the standard library | edges `drive -> p`, `drive -> q`, `drive -> shuffler`, `p -> leaf`, `q -> leaf`; `leaf` reached 0.75 through `p`, 0.25 through `q`; `shuffler`'s self energy all in `random` (Python) or `java.util` (Java) |
 | `gpu` | GPU kernels in a 3:1 ratio, host sleep, overlapping streams | present only on hosts with a GPU (`UNAVAILABLE` otherwise) |
 
 `<lang>` is `python` or `java` (needs `javac` and `java`). Truth has two kinds. Serial programs use nominal truth: iteration counts and identical bodies fix the CPU
@@ -53,7 +54,7 @@ One size cannot serve both bases, so the fine serial programs set their run argu
 ## What is checked
 
 Every program is run through `codegreen project` once per basis: `sampled` (timed stack samples, the default) and
-`instrumented` (probes, with `--basis probe --overhead-check`). The `instrumented` basis is the probe basis. Bases with identical project arguments share one run.
+`instrumented` (probes, with `--basis probe --overhead-check`). The `instrumented` basis is the probe basis. Bases with identical project arguments share one run, and a basis that skips every criterion of a program's kind (the call-graph criteria on the `instrumented` basis) is not run.
 
 | Check | Criterion |
 |---|---|
@@ -62,6 +63,9 @@ Every program is run through `codegreen project` once per basis: `sampled` (time
 | `sleeper` | a sleeping function's share is at most `validate.sleeper_max_share` |
 | `static_wall` | a sleeper's share of the run's static energy is within `validate.static_wall_tol` of its share of the wall time |
 | `overhead` | on the `instrumented` basis only (`--basis probe --overhead-check`): `abs(ln((1 + measured) / (1 + predicted)))` is at most `validate.overhead_log_tol` (0.05, about ln 1.05: the earlier 5-point rule at small overheads, within 5 % of the prediction at large ones), on the medians of `measurement.project.overhead.runs` interleaved plain and probed runs; the criterion is `UNINFORMATIVE` when the report flags `OVERHEAD_UNINFORMATIVE` (the bootstrap interval of the log ratio is wider than the tolerance); the criterion names the measured basis (`overhead.metric`) and the clock of the prediction (`overhead.predicted_clock`). The sampled basis does not run probes and skips it |
+| `call_edges` | calls programs, sampled basis: the recovered edges among the program's named functions are exactly its truth edges, none missing and none spurious |
+| `edge_shares` | calls programs: each truth caller's share of the callee's inclusive energy (edge shares normalised over the truth callers) is within `validate.max_abs_err` of the truth; `UNINFORMATIVE` as `shares` is, over the samples of those edges |
+| `library_calls` | calls programs: the share of a library function's self energy spent in calls into its truth package is within `validate.max_abs_err` of the truth |
 | `energy_shares` | the energy programs' shares match the energy shares measured with each function alone: `validate.energy.alone_runs` runs per function, summing the headline CPU domains' dynamic energy (GPU domains excluded). The noise allowance is `noise_k x s(1-s) x sqrt(sum cv^2)` with `cv` the standard deviation over the mean of the alone runs' energies |
 
 Each criterion ends as one of:

@@ -3,7 +3,7 @@
 Complete reference for the `codegreen` command-line interface.
 
 `codegreen --help` groups the commands into four panels: **Measurement**
-(`measure`, `analyze`, `run`, `monitor`, `project`, `timeline`), **Setup**
+(`measure`, `analyze`, `run`, `monitor`, `project`, `timeline`, `callgraph`), **Setup**
 (`init`, `config`, `init-sensors`, `calibrate`), **Diagnostics** (`info`, `capabilities`,
 `doctor`) and **Validation** (`validate`, `benchmark`). One more command,
 `measure-workload`, is hidden from the help but works. Every command accepts `-h`/`--help`.
@@ -346,6 +346,23 @@ codegreen timeline --nemb nemb.json --out trace.json
 codegreen timeline --nemb nemb.json --jfr run.json --jfr-offset-ns 123456789 --out trace.json
 codegreen timeline --nemb nemb.json --torch kineto.json --torch-offset-ns 42000 --out trace.json
 ```
+
+### `callgraph`
+
+Render the call graph of an existing `codegreen project` report (the `--json` output or `-o DIR/project_results.json`).
+It runs no measurement. Nodes are the project functions with their self and total energy. Edges carry their energy and
+their share of the callee's total energy. `json` also prints the run's library calls.
+
+```bash
+codegreen callgraph REPORT [--format json|dot|mermaid] [--run INDEX]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--format, -f TEXT` | `json` (default: the run's `call_graph` and `library_calls` blocks), `dot` (Graphviz) or `mermaid` (flowchart) |
+| `--run INTEGER` | Index of the run in the report's `runs` (default: -1, the last) |
+
+A report without a call graph (a failure document, or one written before attribution schema 3) or an unknown format exits 1.
 
 ### `analyze`
 

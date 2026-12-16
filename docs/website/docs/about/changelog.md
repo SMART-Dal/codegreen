@@ -4,6 +4,15 @@ For the latest release notes, see [GitHub Releases](https://github.com/SMART-Dal
 
 ## Unreleased
 
+### Call edges and library calls (0.7.0)
+
+- Each `project` run reports `attribution.call_graph` (project functions with their energy, `caller -> callee` edges with samples, energy and share of the callee's inclusive energy) and `attribution.library_calls` (per function, the library entry points it called with their package, samples, energy and share of its self energy, and a project-wide breakdown by package). Both come from the sampled stacks and the same per-interval energy split: library frames between two project frames are contracted, an edge is credited at the callee's outermost occurrence, and the invariants I1-I4 (edges split the callee's inclusive energy, library calls split the caller's self energy, no edge reaches a non-project frame) are checked on every report. See [Attribution Model](../user-guide/attribution-model.md#call-graph-and-library-calls).
+- Anonymous frames (Java lambdas, Python `<lambda>` and comprehensions, C and C++ compiler clones, JavaScript `(anonymous)`) resolve to their enclosing function through `languages.<lang>.line_sampler.anonymous_re`. A lambda's samples were charged to the nearest named caller before; its energy now stays with the function that declares it.
+- New per-language keys `api_skip_re`, `package_re`, `stack_root_re` and `attribution.calls` (`min_samples`, `limits`).
+- `codegreen callgraph REPORT --format json|dot|mermaid` renders the call graph of a saved report.
+- The attribution schema is version 3 (`$defs` `call_graph`, `library_calls`); the project schema stays 2.
+- `codegreen validate` adds `python_calls` and `java_calls` with the criteria `call_edges`, `edge_shares` and `library_calls`.
+
 - `measure --export-plot` records its run in `measurement.nemb.probe_mode` `events`, so the plot is written under the default config. Before, an aggregate run measured, then warned that it wrote no plot.
 - `monitor` per-label latency percentiles use the nearest rank, so `latency_ms_p95` is never below `latency_ms_p50` (with two requests p95 was the shorter one).
 - `doctor` names the `auto` sensor selection instead of reporting `all`.

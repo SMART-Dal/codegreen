@@ -96,6 +96,42 @@ Probe quality (`probe_quality`): `probe_dominated` when the probe cost exceeds `
 ratio is a quotient of two clock deltas, which a coarse tick such as a JVM's 10 ms quantises; under recursion the mean window
 is short and exclusive energy can exceed inclusive energy), `gap_spanned` when a call's window spans a sampler gap.
 
+## Call graph and library calls
+
+The sampled stacks also give each run a dynamic call graph, computed from the same per-interval split. Per sample, the
+frames are mapped to project functions; every other frame (library, native, runtime) is contracted, so two project frames
+with library frames between them are caller and callee. A function repeated next to itself (an anonymous frame resolved
+to its enclosing function, or a callback that re-enters its caller) is one frame.
+
+- An edge `caller -> callee` is credited at the callee's outermost occurrence in the sample, with the sample's energy. The
+  edges into a function and its `root` part (samples where it is the first project frame) therefore split its total
+  (inclusive) energy and samples exactly. Recursion below the outermost occurrence adds no edge.
+- The innermost project frame's own work is split by the frame directly beneath it. If that frame is not a project
+  function and does not match `api_skip_re` (runtime plumbing such as reflection, invokers and stubs), it is the library
+  entry point the function called, and the sample counts as a library call of that function. Otherwise it is the
+  function's own work. Library calls of a function therefore split its self energy.
+- An anonymous frame (`anonymous_re`: Java `lambda$main$0`, Python `<lambda>` and `<genexpr>`, C and C++ `.constprop`,
+  `.isra`, `.part` and `.cold` clones, JavaScript `(anonymous)`) resolves to its enclosing function: to the function named
+  in the frame when the pattern has a `name` group, else to the function of its file declared nearest at or above its line.
+  Anonymous frames are never nodes of the graph, and a lambda that does the work is its enclosing function's own work, not
+  a call into the library that invoked it.
+- A stack whose outermost frame does not match `stack_root_re` was cut by the sampler. Its first project frame's caller is
+  unknown, and such samples are counted in `call_graph.truncated`.
+
+The report checks these invariants on the full data before any cap, and fails loudly when one breaks:
+
+| Invariant | Statement |
+|---|---|
+| I1 | per function, the samples of the edges into it plus its root samples equal its total samples |
+| I2 | the same identity in raw and dynamic energy (within the identity tolerance) |
+| I3 | every edge joins two project functions of the graph, never a library or non-project frame |
+| I4 | per function, its own samples and energy plus those of its library calls equal its self samples and energy, so library calls sit on project functions only |
+| I5 | anonymous frames never appear as nodes |
+| I6 | the output is ordered by energy, samples and names, so a fixed sample file gives one report |
+| I7 | both blocks validate against `attribution.schema.json` (`$defs` `call_graph` and `library_calls`) |
+
+The call graph exists for the sampled basis only; the probe pass does not record callers.
+
 ## Static energy
 
 Static energy goes to the critical path, the root thread: `static_self_j[f]` is the run's static energy times the fraction

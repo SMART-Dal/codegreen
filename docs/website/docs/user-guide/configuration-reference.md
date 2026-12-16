@@ -257,6 +257,8 @@ Keys under `attribution` (see [Attribution Model](attribution-model.md)) and `va
 | `attribution.max_outside_fraction` | 0.1 | Share of samples outside the energy series above which `SAMPLES_OUTSIDE_WINDOW` is flagged |
 | `attribution.runtime_thread_pattern` | regex | JVM and CodeGreen threads reported per thread name, never charged to methods |
 | `attribution.static.root_thread_only` | true | Per-function static energy only when every on-CPU sample came from the root thread |
+| `attribution.calls.min_samples` | 1 | Edges and library calls with fewer samples are left out of the report (counted as omitted) |
+| `attribution.calls.limits` | `callers_per_function` 32, `edges` 2000, `library_calls_per_function` 16, `packages` 200 | Caps on what the call graph and library calls list, ranked by energy; the invariants are checked before any cap |
 | `validate.max_abs_err` / `.sum_slack` / `.sleeper_max_share` / `.static_wall_tol` | 0.05 / 0.01 / 0.05 / 0.05 | Tolerances of the `shares`, `dyn_sum`, `sleeper` and `static_wall` checks |
 | `validate.overhead_log_tol` | 0.05 | `overhead` check: measured and predicted overhead agree when `abs(ln((1 + measured) / (1 + predicted))) <= overhead_log_tol`; also the largest half-width of the bootstrap interval of that ratio before `OVERHEAD_UNINFORMATIVE` |
 | `validate.shares_z` | 3 | `shares` check: `UNINFORMATIVE` when a share outside `max_abs_err` has `shares_z x sqrt(p (1 - p) / n)` above `max_abs_err` (`n` the samples behind it, `validate.bases.<basis>.count`) |
@@ -290,6 +292,8 @@ Read by `codegreen.analysis` on profiled runs only, never on measured runs;
 | `languages.<lang>.line_sampler.rate_hz` | python 97, java 1003 | Line-sample rate |
 | `languages.<lang>.line_sampler.flags` / `.feature_flags` / `.pass_flags` | | Sampler options: always on / switched on by feature name / one extra profiled run each (python: `native`; `idle`, `gil`) |
 | `languages.<lang>.line_sampler.frame_re` / `.library_re` / `.irreducible_re` | | One collapsed frame (groups `func`, `file`, `line`), library files, frames a source rewrite cannot remove |
+| `languages.<lang>.line_sampler.anonymous_re` | | Anonymous frames (lambdas, comprehensions, compiler clones) matched on the function name; a `name` group names the enclosing function, else the function declared nearest at or above the frame's line |
+| `languages.<lang>.line_sampler.api_skip_re` / `.package_re` / `.stack_root_re` | | Matched on a frame's label (`file:function`, or the function or raw frame without a file): runtime plumbing passed over when finding a library entry point, the library package (group `package`), and the frames a complete stack starts with |
 | `languages.python.line_sampler.binary` / `.record` | `py-spy` / `record --format raw --full-filenames` | py-spy binary and its arguments before `--rate` |
 | `languages.python.line_sampler.interpreter_re` / `.alloc_*` | | Interpreter word of the workload command, and the tracemalloc allocation run |
 | `languages.java.line_sampler.async_profiler` | `""` | async-profiler release directory (empty: `$CODEGREEN_ASYNC_PROFILER`); `flags` are JVM options loaded with the agent, `file_replace` maps class separators |

@@ -106,11 +106,23 @@ per-function schemas name exclusive energy differently: `project` uses
 
 The JSON Schemas in `codegreen/schemas/` (`measure`, `run`, `session`, `project`, `project_function`, `attribution`, `static`,
 `gpu_attribution`, `calibration`, `cp_sum`, `cp_meta`, `timeseries`, `validate`) are the contract. A document that stands alone
-carries a `schema_version` (the attribution block's is the constant `"2"`; the `static`, `gpu_attribution` and
+carries a `schema_version` (the attribution block's is the constant `"3"`, which added `call_graph` and `library_calls`; the `static`, `gpu_attribution` and
 `project_function` blocks carry it when written on their own, and `project` takes it from `schema_version("project")`).
 `timeseries` is a bare array, so it has no field to carry a version; its version is that of the document that embeds it.
 `analyze --json`, `capabilities` and `timeline` have no schema: `analyze` and `capabilities` are diagnostic listings of the
 installed tools and the source tree that change with them, and `timeline` writes a plot, not a report.
+
+## Call graph
+
+Each `project` run carries `attribution.call_graph` and `attribution.library_calls` ([Project
+Profiling](project-profiling.md#call-graph-and-library-calls)). `codegreen callgraph REPORT` renders them from a saved report
+without measuring anything: `--format json` (the two blocks), `dot` (Graphviz) or `mermaid`.
+
+```bash
+codegreen project python ./src -r "python3 main.py" -o out
+codegreen callgraph out/project_results.json --format dot | dot -Tsvg > callgraph.svg
+codegreen callgraph out/project_results.json --format mermaid
+```
 
 ## Energy timeline plot
 

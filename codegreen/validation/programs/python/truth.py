@@ -1,5 +1,7 @@
 import json
 import os
+import random
+import sched
 import sys
 import threading
 import time
@@ -21,6 +23,42 @@ def b(n):
         x ^= x >> 7
         x = (x ^ (x << 17)) & 0xFFFFFFFFFFFFFFFF
     return x
+
+
+def leaf(n):
+    x = n | 1
+    for _ in range(n):
+        x = (x ^ (x << 13)) & 0xFFFFFFFFFFFFFFFF
+        x ^= x >> 7
+        x = (x ^ (x << 17)) & 0xFFFFFFFFFFFFFFFF
+    return x
+
+
+def p(n):
+    return leaf(n)
+
+
+def q(n):
+    s = sched.scheduler()
+    s.enter(0, 1, lambda: leaf(n))
+    s.run()
+
+
+def shuffler(xs, k):
+    for _ in range(k):
+        random.shuffle(xs)
+
+
+def drive(total, call):
+    cp = cq = 0
+    for _ in range(0, total, 4 * call):
+        p(call)
+        p(call)
+        p(call)
+        q(call)
+        cp, cq = cp + 3 * call, cq + call
+    shuffler(list(range(1000)), total // 10000)
+    return cp, cq
 
 
 def idle(s):
@@ -72,6 +110,9 @@ def main():
         ci, wi = timed(idle, call / 1000)
         ca, wa = timed(a, total)
         emit({"idle": ci, "a": ca}, {"idle": wi, "a": wa})
+    elif mode == "calls":
+        cp, cq = drive(total, call)
+        emit({"p": cp, "q": cq})
     else:
         raise ValueError(mode)
 
