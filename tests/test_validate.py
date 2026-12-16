@@ -396,3 +396,29 @@ def test_a_crash_outside_the_project_runs_is_that_programs_fail_criterion_not_th
     assert res.exit_code == 1 and (tmp_path / "r.json").exists()
     assert [(c["program"], c["criterion"], c["status"]) for c in rep["criteria"] if c["status"] == "FAIL"] == [("python_energy", "program", "FAIL")] and "disk full" in rep["criteria"][0]["reason"]
     assert rep["programs"]["python_serial_coarse"]["status"] == "PASS"
+
+
+def test_calls_programs_judge_recovered_edges_edge_shares_and_library_calls_on_the_sampled_basis():
+    from codegreen.cli.common import load_config
+    cfg = load_config()["validate"]
+    spec = cfg["programs"]["python_calls"]
+    assert cfg["kinds"]["calls"] == ["call_edges", "edge_shares", "library_calls"] and set(cfg["kinds"]["calls"]) <= set(cfg["bases"]["instrumented"]["skip"])
+    def edge(a, b, share, n=100):
+        return {"caller": f"truth.{a}", "callee": f"truth.{b}", "samples": n, "energy_j": share, "share": share}
+    good = [edge("main", "drive", 1.0), edge("drive", "p", 1.0), edge("drive", "q", 1.0), edge("drive", "shuffler", 1.0), edge("p", "leaf", 0.74, 900), edge("q", "leaf", 0.26, 300)]
+    lib = {"functions": [{"function": "truth.shuffler", "self_j": 1.0, "library_samples": 80, "library_j": 0.99, "omitted": 0,
+                          "calls": [{"package": "random", "entry": "random.py:shuffle", "samples": 80, "energy_j": 0.99, "share": 0.99}]}], "packages": [], "omitted_packages": 0}
+
+    def judged(edges):
+        case = V.Case("python_calls", spec, cfg, V.normalise(dict(spec["truth"])), {})
+        case.docs = {"sampled": {"runs": [{"attribution": {"call_graph": {"edges": edges}, "library_calls": lib}}]}}
+        return [c for chk in cfg["kinds"]["calls"] for c in V.CHECKS[chk](case, "sampled")]
+    assert {c["status"] for c in judged(good)} == {V.PASS}
+    bad = judged([e for e in good if e["caller"] != "truth.q"] + [edge("p", "q", 0.1)])
+    assert [c["status"] for c in bad if c["criterion"] == "call_edges"] == [V.FAIL] and "spurious [('p', 'q')]" in bad[0]["reason"] and "missing [('q', 'leaf')]" in bad[0]["reason"]
+    assert [c["status"] for c in bad if c["criterion"] == "edge_shares"] == [V.FAIL, V.FAIL], "p's share of leaf is all of it without q's edge"
+    few = judged([*good[:4], edge("p", "leaf", 0.75, 30), edge("q", "leaf", 0.25, 10)])
+    assert {c["status"] for c in few if c["criterion"] == "edge_shares"} == {V.UNINFORMATIVE}
+    case = V.Case("python_calls", spec, cfg, V.normalise(dict(spec["truth"])), {})
+    case.docs = {"sampled": {"runs": [{"attribution": {}}]}}
+    assert V.check_call_edges(case, "sampled")[0]["status"] == V.UNAVAILABLE
